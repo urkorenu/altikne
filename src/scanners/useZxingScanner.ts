@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   BrowserMultiFormatReader,
-  DecodeHintType,
-  BarcodeFormat,
-} from "@zxing/library";
+  type IScannerControls,
+} from "@zxing/browser";
+import { DecodeHintType, BarcodeFormat } from "@zxing/library";
 
 export type ScanHit = {
   text: string;
@@ -11,13 +11,8 @@ export type ScanHit = {
   msSinceStart: number;
 };
 
-type TorchCapableTrack = MediaStreamTrack & {
-  applyConstraints?: (c: MediaTrackConstraints) => Promise<void>;
-};
-
 export function useZxingScanner(videoRef: React.RefObject<HTMLVideoElement | null>) {
-  const readerRef = useRef<BrowserMultiFormatReader | null>(null);
-  const controlsRef = useRef<{ stop: () => void } | null>(null);
+  const controlsRef = useRef<IScannerControls | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const startedAtRef = useRef(0);
   const [active, setActive] = useState(false);
@@ -28,7 +23,6 @@ export function useZxingScanner(videoRef: React.RefObject<HTMLVideoElement | nul
   const stop = useCallback(() => {
     controlsRef.current?.stop();
     controlsRef.current = null;
-    readerRef.current?.reset();
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
     setActive(false);
@@ -53,46 +47,33 @@ export function useZxingScanner(videoRef: React.RefObject<HTMLVideoElement | nul
         BarcodeFormat.UPC_A,
         BarcodeFormat.UPC_E,
       ]);
+      hints.set(DecodeHintType.TRY_HARDER, true);
 
-      const reader = new BrowserMultiFormatReader(hints, 250);
-      readerRef.current = reader;
-      startedAtRef.current = performance.now();
+      const reader = new BrowserMultiFormatReader(hints, {
+        delayBetweenScanAttempts: 250,
+      });
 
       try {
-        const devices = await BrowserMultiFormatReader.listVideoInputDevices();
-        const back =
-          devices.find((d) => /back|rear|environment/i.test(d.label)) ??
-          devices[devices.length - 1];
-
         const constraints: MediaStreamConstraints = {
           video: {
-            deviceId: back?.deviceId ? { exact: back.deviceId } : undefined,
-            facingMode: back ? undefined : { ideal: "environment" },
+            facingMode: { ideal: "environment" },
             width: { ideal: 1280 },
             height: { ideal: 720 },
           },
+          audio: false,
         };
 
         const stream = await navigator.mediaDevices.getUserMedia(constraints);
         streamRef.current = stream;
-        video.srcObject = stream;
-        await video.play();
-
-        const track = stream.getVideoTracks()[0] as TorchCapableTrack;
-        const caps = track.getCapabilities?.() as MediaTrackCapabilities & {
-          torch?: boolean;
-          zoom?: { min?: number; max?: number };
-        };
-        if (caps?.torch) {
-          setTorchAvailable(true);
-        }
+        startedAtRef.current = performance.now();
 
         const controls = await reader.decodeFromStream(stream, video, (result, err) => {
           if (result) {
             const ms = Math.round(performance.now() - startedAtRef.current);
+            const fmt = result.getBarcodeFormat();
             onHit({
               text: result.getText(),
-              format: result.getBarcodeFormat().toString(),
+              format: BarcodeFormat[fmt] ?? fmt.toString(),
               msSinceStart: ms,
             });
           }
@@ -101,6 +82,7 @@ export function useZxingScanner(videoRef: React.RefObject<HTMLVideoElement | nul
           }
         });
         controlsRef.current = controls;
+        setTorchAvailable(Boolean(controls.switchTorch));
         setActive(true);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -112,17 +94,13 @@ export function useZxingScanner(videoRef: React.RefObject<HTMLVideoElement | nul
   );
 
   const toggleTorch = useCallback(async () => {
-    const track = streamRef.current?.getVideoTracks()[0] as
-      | TorchCapableTrack
-      | undefined;
-    if (!track?.applyConstraints) {
+    const switchTorch = controlsRef.current?.switchTorch;
+    if (!switchTorch) {
       return;
     }
     const next = !torchOn;
     try {
-      await track.applyConstraints({
-        advanced: [{ torch: next } as MediaTrackConstraintSet],
-      });
+      await switchTorch(next);
       setTorchOn(next);
     } catch {
       setTorchAvailable(false);

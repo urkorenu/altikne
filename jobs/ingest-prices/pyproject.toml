@@ -1,0 +1,9 @@
+[project]
+name = "ingest-prices"
+version = "0.1.0"
+description = "Ingest Israeli supermarket PriceFull XML files into local SQLite product catalog"
+requires-python = ">=3.11"
+dependencies = [
+    "israeli-prices",
+]
+

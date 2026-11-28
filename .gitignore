@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.tsbuildinfo
+data/
+jobs/ingest-prices/.venv/
+__pycache__/
+.DS_Store
+

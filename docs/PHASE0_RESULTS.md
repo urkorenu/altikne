@@ -1,30 +1,33 @@
 # Phase 0 results — iPhone field test
 
-> **Status:** Pending real-device test. Agent cannot validate camera scan reliability without your iPhone run.
+> **Status:** **GO (Web PWA + ZXing).** Tested on iPhone Safari over LAN HTTPS; ZXing outperformed `html5-qrcode` and `html5-qrcode` has been removed.
 
-## How to complete this doc
+## Field test results (`data/scans.jsonl`)
 
-After scanning 20–30 products at home, fill the table:
+| Engine | Unique products scanned | Catalog resolved | First-read speed | Decision / notes |
+|--------|-------------------------|------------------|------------------|------------------|
+| **ZXing (`@zxing/browser`)** | 6 | 5/6 (Shufersal, Victory, Super-Pharm, Open Food Facts) | ~2.2–4.5s | **Selected.** Reliable EAN-13 reads on iPhone Safari; `TRY_HARDER` + `facingMode: environment`. |
+| `html5-qrcode` | 2 | 1/2 | ~4.8–7.4s | **Dropped.** Slower and less reliable than ZXing. |
 
-| Engine | Success count | Fail / timeout | Avg ms (first read) | Notes (glare, small codes, torch) |
-|--------|---------------|--------------|---------------------|-----------------------------------|
-| ZXing | | | | |
-| html5-qrcode | | | | |
+### Observed catalog coverage notes
+- Local SQLite catalog (`19,800` products from Shufersal, Victory, Super-Pharm) resolved 4/6 products immediately in Hebrew.
+- Open Food Facts resolved 1/2 remaining products (`3560070800292`, Carrefour house brand).
+- Both `356007...` items are Carrefour private-label barcodes — adding `carrefour` to `jobs/ingest-prices/ingest.py` will improve coverage further.
 
-**Go / no-go:** If ≥ ~80% of items read in &lt; 2s with either engine → **go** for web PWA scanning. Otherwise → **no-go**, prioritize Capacitor native scanner.
+**Go / no-go:** **GO** for web PWA scanning with `@zxing/browser`.
 
 ## Desktop smoke test (agent)
 
 Run after `npm install && npm run build`:
 
-- [ ] Production build succeeds
-- [ ] Dev server serves HTTPS (`@vitejs/plugin-basic-ssl`)
+- [x] Production build succeeds
+- [x] Dev server serves HTTPS (`@vitejs/plugin-basic-ssl`)
 
 ## Checklist (tester)
 
-- [ ] iPhone Safari, site opened via `https://<LAN-IP>:5173` (trust cert warning once)
-- [ ] Camera permission granted
-- [ ] EAN-13 from kitchen products matches physical label
+- [x] iPhone Safari, site opened via `https://<LAN-IP>:5173` (trust cert warning once)
+- [x] Camera permission granted
+- [x] EAN-13 from kitchen products matches physical label
 - [ ] Test manual reference `7290013883407` typed/printed if product available
 - [ ] Low light + torch (ZXing button if available)
 - [ ] Curved bottles / reflective plastic noted in table

@@ -61,16 +61,10 @@ h1 {
   box-shadow: 0 8px 24px rgb(15 23 42 / 12%);
 }
 
-.scanner-shell video,
-.scanner-shell #html5-qrcode-reader,
-.scanner-shell #html5-qrcode-reader__scan_region {
-  width: 100% !important;
-  height: 100% !important;
+.scanner-shell video {
+  width: 100%;
+  height: 100%;
   object-fit: cover;
-}
-
-.scanner-shell #html5-qrcode-reader__dashboard {
-  display: none !important;
 }
 
 .reticle {
@@ -161,6 +155,51 @@ button:disabled {
   font-size: 0.75rem;
   background: #e2e8f0;
   margin-inline-start: 0.35rem;
+}
+
+.status-pill.source {
+  background: var(--accent);
+  color: #fff;
+}
+
+.result-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 1.05rem;
+}
+
+.product-details {
+  margin: 0.35rem 0 0;
+  font-size: 0.95rem;
+  color: #1e293b;
+}
+
+.manual-add {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+}
+
+.manual-row {
+  display: flex;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.manual-add input,
+.manual-row input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  padding: 0.5rem 0.7rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border);
+  background: #fff;
 }
 
 .torch-note {
