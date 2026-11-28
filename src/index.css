@@ -1,0 +1,170 @@
+:root {
+  font-family:
+    "Rubik",
+    "Segoe UI",
+    system-ui,
+    -apple-system,
+    sans-serif;
+  line-height: 1.45;
+  color: #0f172a;
+  background: #f1f5f9;
+  --accent: #0f766e;
+  --accent-soft: #ccfbf1;
+  --danger: #b91c1c;
+  --surface: #ffffff;
+  --border: #cbd5e1;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  min-height: 100%;
+  min-height: 100dvh;
+}
+
+body {
+  padding: env(safe-area-inset-top) env(safe-area-inset-right)
+    env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+
+.app {
+  max-width: 28rem;
+  margin: 0 auto;
+  padding: 1rem 1rem 2rem;
+}
+
+h1 {
+  font-size: 1.35rem;
+  margin: 0 0 0.5rem;
+  color: var(--accent);
+}
+
+.subtitle {
+  font-size: 0.9rem;
+  color: #64748b;
+  margin: 0 0 1rem;
+}
+
+.scanner-shell {
+  position: relative;
+  border-radius: 1rem;
+  overflow: hidden;
+  background: #0f172a;
+  aspect-ratio: 3 / 4;
+  max-height: min(70dvh, 32rem);
+  border: 2px solid var(--border);
+  box-shadow: 0 8px 24px rgb(15 23 42 / 12%);
+}
+
+.scanner-shell video,
+.scanner-shell #html5-qrcode-reader,
+.scanner-shell #html5-qrcode-reader__scan_region {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover;
+}
+
+.scanner-shell #html5-qrcode-reader__dashboard {
+  display: none !important;
+}
+
+.reticle {
+  pointer-events: none;
+  position: absolute;
+  inset: 18% 10%;
+  border: 2px solid rgb(255 255 255 / 85%);
+  border-radius: 0.5rem;
+  box-shadow: 0 0 0 9999px rgb(0 0 0 / 35%);
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 1rem 0;
+}
+
+button,
+select {
+  font: inherit;
+  padding: 0.55rem 0.85rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+button.primary {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+
+button:disabled {
+  opacity: 0.5;
+}
+
+.result-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  padding: 1rem;
+  margin-top: 1rem;
+}
+
+.result-card.success {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.result-card.error {
+  border-color: #fecaca;
+  background: #fef2f2;
+}
+
+.barcode-display {
+  font-family: ui-monospace, "Cascadia Code", monospace;
+  font-size: 1.35rem;
+  letter-spacing: 0.06em;
+  direction: ltr;
+  text-align: center;
+  margin: 0.5rem 0;
+  word-break: break-all;
+}
+
+.meta {
+  font-size: 0.85rem;
+  color: #475569;
+}
+
+.log {
+  margin-top: 1rem;
+  font-size: 0.8rem;
+  max-height: 8rem;
+  overflow-y: auto;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  padding: 0.5rem;
+  direction: ltr;
+  text-align: left;
+}
+
+.status-pill {
+  display: inline-block;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  background: #e2e8f0;
+  margin-inline-start: 0.35rem;
+}
+
+.torch-note {
+  font-size: 0.8rem;
+  color: #64748b;
+  margin-top: 0.5rem;
+}
