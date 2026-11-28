@@ -15,6 +15,7 @@ import {
   lookupProduct,
   playScanBeep,
   saveProduct,
+  unlockScanAudio,
   updateInventoryItem,
   type CatalogHealth,
   type InventoryItem,
@@ -109,6 +110,24 @@ export default function App() {
   useEffect(() => {
     void refreshData();
   }, [refreshData]);
+
+  // Keep iOS Safari Web Audio unlocked on any user touch/click or returning from background.
+  useEffect(() => {
+    const onGesture = () => unlockScanAudio();
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        unlockScanAudio();
+      }
+    };
+    window.addEventListener("touchstart", onGesture, { passive: true });
+    window.addEventListener("pointerdown", onGesture, { passive: true });
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("touchstart", onGesture);
+      window.removeEventListener("pointerdown", onGesture);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
 
   const zxing = useZxingScanner(videoRef);
 
@@ -408,11 +427,12 @@ export default function App() {
                 <button
                   type="button"
                   className="primary grow"
-                  onClick={() =>
-                    void zxing.start((h) =>
-                      onHit(h.text, h.format, h.msSinceStart),
-                    )
-                  }
+                  onClick={() => {
+                    unlockScanAudio();
+                    void zxing
+                      .start((h) => onHit(h.text, h.format, h.msSinceStart))
+                      .then(() => unlockScanAudio());
+                  }}
                 >
                   הפעל מצלמה
                 </button>

@@ -72,3 +72,4 @@ export function getDb(): DatabaseSync {
   dbInstance = db;
   return db;
 }
+

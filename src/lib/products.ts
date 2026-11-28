@@ -266,27 +266,107 @@ export function formatSourceLabel(
   return fallback[source] ?? source;
 }
 
-export function playScanBeep(positive = true) {
+let sharedAudioCtx: AudioContext | null = null;
+
+function setPlaybackAudioSession() {
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext })
-        .webkitAudioContext;
-    if (!AudioCtx) {
+    const nav = navigator as Navigator & {
+      audioSession?: { type: string };
+    };
+    if (nav.audioSession && nav.audioSession.type !== "playback") {
+      nav.audioSession.type = "playback";
+    }
+  } catch {
+    // unsupported browser
+  }
+}
+
+function getSharedAudioContext(): AudioContext | null {
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext })
+      .webkitAudioContext;
+  if (!AudioCtx) {
+    return null;
+  }
+  if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
+    sharedAudioCtx = new AudioCtx();
+  }
+  return sharedAudioCtx;
+}
+
+/**
+ * Unlock Web Audio synchronously inside a user gesture (required by iOS Safari)
+ * so subsequent async barcode scan callbacks always produce sound reliably.
+ */
+export function unlockScanAudio() {
+  try {
+    setPlaybackAudioSession();
+    const ctx = getSharedAudioContext();
+    if (!ctx) {
       return;
     }
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = "sine";
-    osc.frequency.value = positive ? 880 : 520;
-    gain.gain.value = 0.08;
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.09);
-    setTimeout(() => void ctx.close(), 200);
+    if (ctx.state !== "running") {
+      void ctx.resume().catch(() => {});
+      // Play a 1-sample silent buffer to unlock/re-activate the audio session on iOS.
+      const buffer = ctx.createBuffer(1, 1, 22050);
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+      source.start(0);
+    }
   } catch {
-    // ignore autoplay restriction
+    // ignore if audio unavailable
+  }
+}
+
+export function playScanBeep(positive = true) {
+  try {
+    setPlaybackAudioSession();
+    const ctx = getSharedAudioContext();
+    if (!ctx) {
+      return;
+    }
+
+    const scheduleTone = () => {
+      const now = ctx.currentTime + 0.005;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(positive ? 920 : 440, now);
+
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.18, now + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.11);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.12);
+
+      if (!positive) {
+        // Subtle second low tone for "not found"
+        const osc2 = ctx.createOscillator();
+        const gain2 = ctx.createGain();
+        osc2.type = "sine";
+        osc2.frequency.setValueAtTime(340, now + 0.14);
+        gain2.gain.setValueAtTime(0.0001, now + 0.14);
+        gain2.gain.linearRampToValueAtTime(0.15, now + 0.15);
+        gain2.gain.exponentialRampToValueAtTime(0.0001, now + 0.25);
+        osc2.connect(gain2);
+        gain2.connect(ctx.destination);
+        osc2.start(now + 0.14);
+        osc2.stop(now + 0.26);
+      }
+    };
+
+    // Handle both "suspended" and Safari-specific "interrupted" states.
+    if (ctx.state !== "running") {
+      void ctx.resume().then(scheduleTone).catch(() => {});
+    } else {
+      scheduleTone();
+    }
+  } catch {
+    // ignore audio failure
   }
 }

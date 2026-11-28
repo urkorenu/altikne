@@ -36,3 +36,4 @@ ENV AUTO_INGEST=1
 EXPOSE 3000
 
 CMD ["node", "--experimental-strip-types", "server/index.ts"]
+

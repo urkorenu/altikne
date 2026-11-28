@@ -27,7 +27,7 @@ function triggerCatalogIngest(reason: string) {
   console.log(`[INGEST] starting Israeli catalog sync (${reason})...`);
   const child = spawn(
     INGEST_PYTHON,
-    [INGEST_SCRIPT, "--workers", "8", "--db", DB_PATH],
+    [INGEST_SCRIPT, "--workers", "4", "--db", DB_PATH],
     { stdio: "inherit" },
   );
   child.on("exit", (code) => {
