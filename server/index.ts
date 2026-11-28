@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -13,29 +13,29 @@ const INGEST_PYTHON =
   path.resolve(process.cwd(), "jobs/ingest-prices/.venv/bin/python");
 const INGEST_SCRIPT = path.resolve(process.cwd(), "jobs/ingest-prices/ingest.py");
 
-let ingestRunning = false;
+let ingestChild: ChildProcess | null = null;
 
 function triggerCatalogIngest(reason: string) {
-  if (ingestRunning) {
+  if (ingestChild) {
     return;
   }
   if (!fs.existsSync(INGEST_PYTHON) || !fs.existsSync(INGEST_SCRIPT)) {
     console.warn("[INGEST] skipped — Python venv or ingest.py not found");
     return;
   }
-  ingestRunning = true;
   console.log(`[INGEST] starting Israeli catalog sync (${reason})...`);
   const child = spawn(
     INGEST_PYTHON,
-    [INGEST_SCRIPT, "--workers", "4", "--db", DB_PATH],
+    [INGEST_SCRIPT, "--workers", "2", "--db", DB_PATH],
     { stdio: "inherit" },
   );
+  ingestChild = child;
   child.on("exit", (code) => {
-    ingestRunning = false;
+    ingestChild = null;
     console.log(`[INGEST] finished with exit code ${code}`);
   });
   child.on("error", (err) => {
-    ingestRunning = false;
+    ingestChild = null;
     console.error("[INGEST] failed to start:", err.message);
   });
 }
@@ -86,11 +86,38 @@ const { count } = db.prepare("SELECT COUNT(*) AS count FROM products").get() as 
 };
 
 const server = http.createServer(async (req, res) => {
+  // Fast zero-DB liveness endpoint for Fly.io / Render health checks.
+  if (req.method === "GET" && (req.url === "/healthz" || req.url?.startsWith("/healthz?"))) {
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.end('{"ok":true}');
+    return;
+  }
   const handled = await handleApiRequest(req, res);
   if (!handled) {
     serveStatic(req, res);
   }
 });
+
+function shutdown(signal: string) {
+  console.log(`Received ${signal}, shutting down cleanly...`);
+  if (ingestChild) {
+    ingestChild.kill("SIGTERM");
+    ingestChild = null;
+  }
+  server.close(() => {
+    try {
+      db.close();
+    } catch {
+      // already closed
+    }
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 3000).unref();
+}
+
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 server.listen(PORT, HOST, () => {
   console.log(

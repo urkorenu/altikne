@@ -17,8 +17,9 @@ from israeli_prices.core.http import HttpClient, USER_AGENT
 
 def init_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30.0)
     conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS products (
@@ -51,8 +52,8 @@ def init_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def make_http_client(verify_ssl: bool = True, timeout: float = 25.0) -> HttpClient:
-    client = HttpClient(timeout=timeout, retries=2)
+def make_http_client(verify_ssl: bool = True, timeout: float = 15.0) -> HttpClient:
+    client = HttpClient(timeout=timeout, retries=1)
     if not verify_ssl:
         client._client.close()
         client._client = httpx.Client(
@@ -148,9 +149,12 @@ def upsert_items(
         if prev is None or len(name) > len(prev[2]):
             rows[gtin14] = (gtin14, barcode, name, manufacturer, qty, unit, chain, now)
 
-    with conn:
-        for row in rows.values():
-            conn.execute(
+    row_list = list(rows.values())
+    chunk_size = 500
+    for start in range(0, len(row_list), chunk_size):
+        chunk = row_list[start : start + chunk_size]
+        with conn:
+            conn.executemany(
                 """
                 INSERT INTO products (gtin14, barcode, name, manufacturer, quantity, unit, source, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -170,9 +174,9 @@ def upsert_items(
                     END,
                     updated_at = excluded.updated_at;
                 """,
-                row,
+                chunk,
             )
-            upserted += 1
+            upserted += len(chunk)
 
     return seen, upserted
 
