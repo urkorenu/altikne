@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: pantry-inventory-il
+    runtime: docker
+    region: frankfurt
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: "3000"
+      - key: DATA_DIR
+        value: /data
+      - key: AUTO_INGEST
+        value: "1"
+    disk:
+      name: pantry-data
+      mountPath: /data
+      sizeGB: 1

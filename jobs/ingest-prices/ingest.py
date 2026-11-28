@@ -1,23 +1,18 @@
 #!/usr/bin/env python3
-"""Ingest Israeli supermarket PriceFull XML files into a local SQLite product catalog."""
+"""Ingest Israeli supermarket PriceFull XML files from all supported chains into SQLite."""
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import httpx
 import israeli_prices as ilp
-
-DEFAULT_CHAINS = [
-    "shufersal",
-    "rami-levy",
-    "victory",
-    "yochananof",
-    "super-pharm",
-]
+from israeli_prices.core.http import HttpClient, USER_AGENT
 
 
 def init_db(db_path: Path) -> sqlite3.Connection:
@@ -41,19 +36,72 @@ def init_db(db_path: Path) -> sqlite3.Connection:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode);"
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS chains (
+            slug TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            name_he TEXT NOT NULL,
+            product_count INTEGER NOT NULL DEFAULT 0,
+            last_ingested_at TEXT
+        );
+        """
+    )
     conn.commit()
     return conn
 
 
-def pick_representative_file(chain: str) -> ilp.FileRef | None:
-    refs = ilp.list_files(chain, file_type=ilp.FileType.PRICE_FULL, limit=12)
+def make_http_client(verify_ssl: bool = True, timeout: float = 25.0) -> HttpClient:
+    client = HttpClient(timeout=timeout, retries=2)
+    if not verify_ssl:
+        client._client.close()
+        client._client = httpx.Client(
+            timeout=timeout,
+            headers={"User-Agent": USER_AGENT},
+            follow_redirects=True,
+            verify=False,
+        )
+    return client
+
+
+def pick_representative_file(adapter) -> ilp.FileRef | None:
+    refs: list[ilp.FileRef] = []
+    for ref in adapter.iter_files(file_type=ilp.FileType.PRICE_FULL):
+        refs.append(ref)
+        if len(refs) >= 12:
+            break
     if not refs:
         return None
-    # Prefer the largest file among the recent snapshots to capture a full-size store.
     sized = [r for r in refs if getattr(r, "size", None)]
     if sized:
         return max(sized, key=lambda r: r.size)
     return refs[0]
+
+
+def fetch_chain_items(chain_slug: str) -> tuple[str, str, list[ilp.PriceItem]]:
+    """Fetch and parse one representative PriceFull file for a chain."""
+    for verify_ssl in (True, False):
+        http_client = make_http_client(verify_ssl=verify_ssl)
+        try:
+            adapter = ilp.get_adapter(chain_slug, client=http_client)
+            ref = pick_representative_file(adapter)
+            if ref is None:
+                return chain_slug, "", []
+            payload = adapter.download(ref)
+            price_file = ilp.parse(payload)
+            return chain_slug, ref.name, price_file.items
+        except Exception as exc:
+            msg = str(exc)
+            if verify_ssl and (
+                "CERTIFICATE_VERIFY_FAILED" in msg
+                or "SSL" in msg
+                or "certificate" in msg.lower()
+            ):
+                continue
+            raise
+        finally:
+            http_client.close()
+    return chain_slug, "", []
 
 
 def format_quantity(item: ilp.PriceItem) -> tuple[str | None, str | None]:
@@ -93,9 +141,7 @@ def upsert_items(
         if not name:
             continue
         seen += 1
-        barcode = raw_code.lstrip("0") or raw_code
-        if len(raw_code) in (8, 12, 13):
-            barcode = raw_code
+        barcode = raw_code if len(raw_code) in (8, 12, 13) else (raw_code.lstrip("0") or raw_code)
         manufacturer = clean_text(item.manufacturer)
         qty, unit = format_quantity(item)
         prev = rows.get(gtin14)
@@ -132,12 +178,21 @@ def upsert_items(
 
 
 def main() -> int:
+    implemented_chains = ilp.list_chains(implemented_only=True)
+    chain_by_slug = {c.slug: c for c in implemented_chains}
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--chains",
         nargs="+",
-        default=DEFAULT_CHAINS,
-        help="Chain slugs to ingest",
+        default=[c.slug for c in implemented_chains],
+        help="Chain slugs to ingest (defaults to all implemented Israeli chains)",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=6,
+        help="Number of parallel chain downloaders",
     )
     parser.add_argument(
         "--db",
@@ -148,39 +203,71 @@ def main() -> int:
     args = parser.parse_args()
 
     conn = init_db(args.db)
-    succeeded = 0
-
-    for chain in args.chains:
-        print(f"[{chain}] listing PriceFull files...", flush=True)
-        try:
-            ref = pick_representative_file(chain)
-            if ref is None:
-                print(f"[{chain}] no PriceFull files found, skipping", flush=True)
-                continue
-            print(f"[{chain}] downloading {ref.name}...", flush=True)
-            payload = ilp.download(ref)
-            price_file = ilp.parse(payload)
-            seen, upserted = upsert_items(conn, chain, price_file.items)
-            print(
-                f"[{chain}] parsed {len(price_file.items)} rows, "
-                f"{seen} valid GTINs, upserted {upserted} unique products",
-                flush=True,
+    with conn:
+        for c in implemented_chains:
+            conn.execute(
+                """
+                INSERT INTO chains (slug, name, name_he)
+                VALUES (?, ?, ?)
+                ON CONFLICT(slug) DO UPDATE SET
+                    name = excluded.name,
+                    name_he = excluded.name_he;
+                """,
+                (c.slug, c.name, c.name_he),
             )
-            succeeded += 1
-        except Exception as exc:
-            print(f"[{chain}] ERROR: {exc}", file=sys.stderr, flush=True)
+
+    print(f"Ingesting {len(args.chains)} Israeli chains with {args.workers} workers...", flush=True)
+    succeeded = 0
+    failed: list[tuple[str, str]] = []
+
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        future_map = {
+            pool.submit(fetch_chain_items, slug): slug for slug in args.chains
+        }
+        for future in as_completed(future_map):
+            slug = future_map[future]
+            try:
+                _, filename, items = future.result()
+                if not items:
+                    print(f"[{slug}] no PriceFull items returned, skipping", flush=True)
+                    failed.append((slug, "empty"))
+                    continue
+                seen, upserted = upsert_items(conn, slug, items)
+                now = datetime.now(timezone.utc).isoformat()
+                with conn:
+                    conn.execute(
+                        """
+                        UPDATE chains
+                        SET product_count = ?, last_ingested_at = ?
+                        WHERE slug = ?
+                        """,
+                        (upserted, now, slug),
+                    )
+                label = chain_by_slug[slug].name_he if slug in chain_by_slug else slug
+                print(
+                    f"[{slug}] ({label}) {filename} -> {len(items)} rows, {upserted} unique GTINs",
+                    flush=True,
+                )
+                succeeded += 1
+            except Exception as exc:
+                print(f"[{slug}] ERROR: {exc}", file=sys.stderr, flush=True)
+                failed.append((slug, str(exc)))
 
     total = conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
-    print(f"\nCatalog ready at {args.db} — {total} total unique products ({succeeded}/{len(args.chains)} chains succeeded).")
+    print(
+        f"\nCatalog ready at {args.db} — {total:,} total unique products "
+        f"({succeeded}/{len(args.chains)} chains succeeded).",
+        flush=True,
+    )
+    if failed:
+        print(f"Skipped/failed chains ({len(failed)}): {[f[0] for f in failed]}", flush=True)
 
-    sample = conn.execute(
-        "SELECT barcode, name, manufacturer, quantity, unit, source FROM products WHERE barcode = ?",
-        ("7290013883407",),
-    ).fetchone()
-    if sample:
-        print(f"Test barcode 7290013883407 FOUND: {sample}")
-    else:
-        print("Test barcode 7290013883407 not in ingested chains (will fall back to OFF/manual).")
+    for test_code in ("3560071352776", "3560070800292", "7290000188355"):
+        sample = conn.execute(
+            "SELECT barcode, name, manufacturer, quantity, unit, source FROM products WHERE barcode = ?",
+            (test_code,),
+        ).fetchone()
+        print(f"Check {test_code}: {sample or 'not found'}")
 
     conn.close()
     return 0 if succeeded > 0 else 1
@@ -188,4 +275,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

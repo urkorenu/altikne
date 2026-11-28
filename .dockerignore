@@ -1,0 +1,7 @@
+node_modules
+dist
+data
+jobs/ingest-prices/.venv
+.git
+.DS_Store
+*.tsbuildinfo
