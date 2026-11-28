@@ -1,9 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  formatScanLabel,
-  isValidEan13,
-  TEST_BARCODE,
-} from "./lib/barcodes";
+import { isValidEan13 } from "./lib/barcodes";
 import {
   adjustInventory,
   deleteInventoryItem,
@@ -31,13 +27,9 @@ type LastScan = {
   sourceMode: "zxing" | "manual";
   scanMode: ScanMode;
   appliedDelta: number;
-  format: string;
-  ms: number;
-  at: string;
   loading: boolean;
   product: Product | null;
   inventory: InventoryItem | null;
-  lookupMs?: number;
 };
 
 function getExpiryStatus(expiryDate: string | null): "expired" | "soon" | "ok" | null {
@@ -60,6 +52,102 @@ function getExpiryStatus(expiryDate: string | null): "expired" | "soon" | "ok" |
   return "ok";
 }
 
+function formatExpiryLabel(expiryDate: string): string {
+  const parts = expiryDate.split("-");
+  if (parts.length !== 3) {
+    return expiryDate;
+  }
+  return `${parts[2]}/${parts[1]}`;
+}
+
+/* Minimal crisp stroke icons */
+function IconScan() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M4 7V5a2 2 0 0 1 2-2h2" />
+      <path d="M16 3h2a2 2 0 0 1 2 2v2" />
+      <path d="M20 17v2a2 2 0 0 1-2 2h-2" />
+      <path d="M8 21H6a2 2 0 0 1-2-2v-2" />
+      <path d="M7 12h10" />
+    </svg>
+  );
+}
+
+function IconPantry() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="4" y="3" width="16" height="18" rx="3" />
+      <path d="M4 11h16" />
+      <path d="M9 7h6" />
+      <path d="M9 15h6" />
+    </svg>
+  );
+}
+
+function IconCart() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M6 7h12l-1 13H7L6 7Z" />
+      <path d="M9 7V6a3 3 0 0 1 6 0v1" />
+    </svg>
+  );
+}
+
+function IconSearch() {
+  return (
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="11" cy="11" r="7" />
+      <path d="m20 20-3.5-3.5" />
+    </svg>
+  );
+}
+
+function IconCamera() {
+  return (
+    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M14.5 4h-5L7.5 6.5H5A2.5 2.5 0 0 0 2.5 9v9A2.5 2.5 0 0 0 5 20.5h14a2.5 2.5 0 0 0 2.5-2.5V9A2.5 2.5 0 0 0 19 6.5h-2.5L14.5 4Z" />
+      <circle cx="12" cy="13" r="3.5" />
+    </svg>
+  );
+}
+
+function IconTorch({ on }: { on: boolean }) {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill={on ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M13 2 3 14h8l-1 8 10-12h-8l1-8Z" />
+    </svg>
+  );
+}
+
+function IconCheck() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M20 6 9 17l-5-5" />
+    </svg>
+  );
+}
+
+function IconChevron({ open }: { open: boolean }) {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      style={{
+        transform: open ? "rotate(180deg)" : "rotate(0deg)",
+        transition: "transform 180ms ease",
+      }}
+    >
+      <path d="m6 9 6 6 6-6" />
+    </svg>
+  );
+}
+
 export default function App() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [tab, setTab] = useState<Tab>("scan");
@@ -69,7 +157,8 @@ export default function App() {
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [lastScan, setLastScan] = useState<LastScan | null>(null);
 
-  // Manual barcode lookup & unknown product creation
+  // Manual barcode sheet & unknown product creation
+  const [showManualInput, setShowManualInput] = useState(false);
   const [manualCode, setManualCode] = useState("");
   const [newName, setNewName] = useState("");
   const [newManufacturer, setNewManufacturer] = useState("");
@@ -79,7 +168,7 @@ export default function App() {
   // Pantry filters & inline edit
   const [search, setSearch] = useState("");
   const [locationFilter, setLocationFilter] = useState<string>("הכל");
-  const [editingBarcode, setEditingBarcode] = useState<string | null>(null);
+  const [expandedBarcode, setExpandedBarcode] = useState<string | null>(null);
   const [copiedNotice, setCopiedNotice] = useState(false);
 
   const lastCodeRef = useRef("");
@@ -111,7 +200,7 @@ export default function App() {
     void refreshData();
   }, [refreshData]);
 
-  // Keep iOS Safari Web Audio unlocked on any user touch/click or returning from background.
+  // Keep iOS Safari Web Audio unlocked on any touch/click or returning from background.
   useEffect(() => {
     const onGesture = () => unlockScanAudio();
     const onVisibility = () => {
@@ -131,7 +220,6 @@ export default function App() {
 
   const zxing = useZxingScanner(videoRef);
 
-  // Stop camera automatically when leaving Scan tab.
   useEffect(() => {
     if (tab !== "scan" && zxing.active) {
       zxing.stop();
@@ -148,7 +236,6 @@ export default function App() {
       const seq = ++lookupSeqRef.current;
       const mode = scanModeRef.current;
       const location = scanLocationRef.current;
-      const at = new Date().toLocaleTimeString("he-IL");
 
       setNewName("");
       setNewManufacturer("");
@@ -159,20 +246,16 @@ export default function App() {
         sourceMode,
         scanMode: mode,
         appliedDelta: 0,
-        format,
-        ms,
-        at,
         loading: true,
         product: null,
         inventory: null,
       });
 
-      const { product, inventory: existingInv, lookupMs } = await lookupProduct(code);
+      const { product, inventory: existingInv } = await lookupProduct(code);
 
       let updatedInv = existingInv;
       let appliedDelta = 0;
 
-      // Auto-adjust inventory when product is known and mode is scan-in or scan-out.
       if (product && mode !== "check") {
         appliedDelta = mode === "in" ? 1 : -1;
         try {
@@ -210,13 +293,9 @@ export default function App() {
         sourceMode,
         scanMode: mode,
         appliedDelta,
-        format,
-        ms,
-        at,
         loading: false,
         product,
         inventory: updatedInv,
-        lookupMs,
       });
     },
     [refreshData],
@@ -235,12 +314,22 @@ export default function App() {
     [resolveBarcode],
   );
 
+  const handleStartCamera = () => {
+    unlockScanAudio();
+    void zxing
+      .start((h) => onHit(h.text, h.format, h.msSinceStart))
+      .then(() => unlockScanAudio());
+  };
+
   const handleManualLookup = (codeToLookup: string) => {
     const cleaned = codeToLookup.trim();
     if (!cleaned) {
       return;
     }
+    unlockScanAudio();
     void resolveBarcode(cleaned, "MANUAL", 0, "manual");
+    setManualCode("");
+    setShowManualInput(false);
   };
 
   const handleQuickAdjust = async (barcode: string, delta: number, location?: string) => {
@@ -266,8 +355,8 @@ export default function App() {
 
   const handleDeleteItem = async (barcode: string) => {
     await deleteInventoryItem(barcode);
-    if (editingBarcode === barcode) {
-      setEditingBarcode(null);
+    if (expandedBarcode === barcode) {
+      setExpandedBarcode(null);
     }
     setLastScan((prev) =>
       prev && prev.code === barcode ? { ...prev, inventory: null } : prev,
@@ -344,10 +433,13 @@ export default function App() {
 
   const handleCopyShoppingList = async () => {
     const lines = shoppingItems.map((item) => {
-      const needed = Math.max(1, Math.ceil(item.min_quantity - item.quantity + (item.quantity === 0 ? 0 : 1)));
+      const needed = Math.max(
+        1,
+        Math.ceil(item.min_quantity - item.quantity + (item.quantity === 0 ? 0 : 1)),
+      );
       const label = item.name || item.barcode;
       const pack = [item.pack_quantity, item.pack_unit].filter(Boolean).join(" ");
-      return `• ${label}${pack ? ` (${pack})` : ""} × ${needed}`;
+      return `• ${label}${pack ? ` (${pack})` : ""}${needed > 1 ? ` × ${needed}` : ""}`;
     });
     const text = `רשימת קניות:\n${lines.join("\n")}`;
     try {
@@ -359,225 +451,275 @@ export default function App() {
     }
   };
 
-  const valid = lastScan ? isValidEan13(lastScan.code) : null;
   const packSize = lastScan?.product
     ? [lastScan.product.quantity, lastScan.product.unit]
         .filter(Boolean)
         .join(" ")
     : "";
 
+  const headerTitle =
+    tab === "scan" ? "סריקה" : tab === "pantry" ? "המזווה שלי" : "רשימת קניות";
+
   return (
     <div className="shell">
       <main className="app">
         <header className="topbar">
-          <div>
-            <h1>מזווה חכם</h1>
-            {health && (
-              <p className="subtitle">
-                {health.productCount.toLocaleString("he-IL")} מוצרים מ-
-                {health.chainCount} רשתות בישראל
-              </p>
-            )}
-          </div>
+          <h1>{headerTitle}</h1>
+          {tab === "scan" && (
+            <button
+              type="button"
+              className="text-action"
+              onClick={() => setShowManualInput((v) => !v)}
+            >
+              {showManualInput ? "סגור" : "הקלד ברקוד"}
+            </button>
+          )}
+          {tab === "shopping" && shoppingItems.length > 0 && (
+            <button
+              type="button"
+              className="text-action accent"
+              onClick={() => void handleCopyShoppingList()}
+            >
+              {copiedNotice ? "הועתק ✓" : "העתק רשימה"}
+            </button>
+          )}
         </header>
 
         {tab === "scan" && (
-          <section className="tab-panel">
+          <section className="stack">
             <div className="segmented" role="group" aria-label="מצב סריקה">
               <button
                 type="button"
                 className={scanMode === "in" ? "active in" : ""}
                 onClick={() => setScanMode("in")}
               >
-                + הכנסה למלאי
+                הוספה
               </button>
               <button
                 type="button"
                 className={scanMode === "out" ? "active out" : ""}
                 onClick={() => setScanMode("out")}
               >
-                − הוצאה משימוש
+                הוצאה
               </button>
               <button
                 type="button"
                 className={scanMode === "check" ? "active" : ""}
                 onClick={() => setScanMode("check")}
               >
-                בדיקה בלבד
+                בדיקה
               </button>
             </div>
 
-            {scanMode === "in" && (
-              <div className="chips" aria-label="מיקום אחסון">
-                {LOCATIONS.map((loc) => (
+            {showManualInput && (
+              <form
+                className="inline-search"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleManualLookup(manualCode);
+                }}
+              >
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  dir="ltr"
+                  autoFocus
+                  placeholder="הקלד מספר ברקוד..."
+                  value={manualCode}
+                  onChange={(e) => setManualCode(e.target.value)}
+                />
+                <button type="submit" className="btn-solid">
+                  חפש
+                </button>
+              </form>
+            )}
+
+            <div className={`viewfinder ${zxing.active ? "live" : ""}`}>
+              <video ref={videoRef} playsInline muted autoPlay />
+
+              {zxing.active ? (
+                <>
+                  <div className="scan-frame" aria-hidden>
+                    <span className="corner tl" />
+                    <span className="corner tr" />
+                    <span className="corner bl" />
+                    <span className="corner br" />
+                  </div>
+                  <div className="viewfinder-bar">
+                    <button
+                      type="button"
+                      className="glass-btn"
+                      onClick={() => zxing.stop()}
+                    >
+                      עצור
+                    </button>
+                    {zxing.torchAvailable && (
+                      <button
+                        type="button"
+                        className={`glass-btn icon-only ${zxing.torchOn ? "lit" : ""}`}
+                        aria-label={zxing.torchOn ? "כבה פנס" : "הדלק פנס"}
+                        onClick={() => void zxing.toggleTorch()}
+                      >
+                        <IconTorch on={zxing.torchOn} />
+                      </button>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <div className="viewfinder-idle">
+                  <div className="idle-icon">
+                    <IconCamera />
+                  </div>
+                  <p className="idle-copy">
+                    {scanMode === "in"
+                      ? "סרוק מוצר כדי להוסיף למלאי"
+                      : scanMode === "out"
+                        ? "סרוק מוצר שנגמר או יצא משימוש"
+                        : "סרוק מוצר כדי לבדוק פרטים ומלאי"}
+                  </p>
                   <button
-                    key={loc}
                     type="button"
-                    className={`chip ${scanLocation === loc ? "active" : ""}`}
-                    onClick={() => setScanLocation(loc)}
+                    className="btn-solid btn-lg"
+                    onClick={handleStartCamera}
                   >
-                    {loc}
+                    הפעל מצלמה
                   </button>
-                ))}
+                </div>
+              )}
+            </div>
+
+            {scanMode === "in" && (
+              <div className="location-strip" aria-label="מיקום אחסון">
+                <span className="strip-label">אחסון ב:</span>
+                <div className="pill-row">
+                  {LOCATIONS.map((loc) => (
+                    <button
+                      key={loc}
+                      type="button"
+                      className={`pill ${scanLocation === loc ? "active" : ""}`}
+                      onClick={() => setScanLocation(loc)}
+                    >
+                      {loc}
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
 
-            <div className="controls">
-              {!zxing.active ? (
-                <button
-                  type="button"
-                  className="primary grow"
-                  onClick={() => {
-                    unlockScanAudio();
-                    void zxing
-                      .start((h) => onHit(h.text, h.format, h.msSinceStart))
-                      .then(() => unlockScanAudio());
-                  }}
-                >
-                  הפעל מצלמה
-                </button>
-              ) : (
-                <button type="button" className="grow" onClick={() => zxing.stop()}>
-                  עצור מצלמה
-                </button>
-              )}
-              {zxing.torchAvailable && zxing.active && (
-                <button type="button" onClick={() => void zxing.toggleTorch()}>
-                  {zxing.torchOn ? "כבה פנס" : "פנס"}
-                </button>
-              )}
-            </div>
-
-            <div className="scanner-shell">
-              <video ref={videoRef} playsInline muted autoPlay />
-              <div className="reticle" aria-hidden />
-            </div>
-
             {zxing.error && (
-              <div className="result-card error" role="alert">
-                <strong>שגיאת מצלמה</strong>
-                <p className="meta">{zxing.error}</p>
+              <div className="card notice-error" role="alert">
+                <strong>לא ניתן להפעיל את המצלמה</strong>
+                <p className="sub">{zxing.error}</p>
               </div>
             )}
 
             {lastScan && (
-              <div
-                className={`result-card ${lastScan.product ? "success" : ""}`}
-                role="status"
-              >
-                <div className="result-header">
-                  <strong>
-                    {lastScan.loading
-                      ? "מחפש מוצר..."
-                      : lastScan.product
-                        ? lastScan.product.name
-                        : "מוצר לא נמצא בקטלוג"}
-                  </strong>
-                  {lastScan.product && (
-                    <span className="status-pill source">
-                      {formatSourceLabel(
-                        lastScan.product.source,
-                        lastScan.product.source_name_he,
-                        health?.chains,
-                      )}
-                    </span>
-                  )}
-                </div>
-
-                {lastScan.product && (lastScan.product.manufacturer || packSize) && (
-                  <p className="product-details">
-                    {[lastScan.product.manufacturer, packSize]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </p>
-                )}
-
-                {lastScan.product && !lastScan.loading && (
-                  <div className="scan-inventory-bar">
-                    <div className="qty-summary">
-                      <span className="qty-pill">
-                        במלאי: {lastScan.inventory?.quantity ?? 0}
-                      </span>
-                      {lastScan.inventory?.location && (
-                        <span className="status-pill">
-                          {lastScan.inventory.location}
-                        </span>
-                      )}
-                      {lastScan.appliedDelta !== 0 && (
-                        <span className="delta-badge">
-                          {lastScan.appliedDelta > 0 ? "+1 נוסף" : "−1 הוסר"}
-                        </span>
-                      )}
-                    </div>
-                    <div className="qty-actions">
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        onClick={() =>
-                          void handleQuickAdjust(
-                            lastScan.code,
-                            1,
-                            lastScan.inventory?.location ?? scanLocation,
-                          )
-                        }
-                      >
-                        +1
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        onClick={() => void handleQuickAdjust(lastScan.code, -1)}
-                      >
-                        −1
-                      </button>
-                      {lastScan.appliedDelta !== 0 && (
+              <div className="card scan-result" role="status">
+                {lastScan.loading ? (
+                  <p className="loading-line">מחפש מוצר...</p>
+                ) : lastScan.product ? (
+                  <>
+                    <div className="scan-result-top">
+                      <div className="scan-result-text">
+                        <strong className="product-title">
+                          {lastScan.product.name}
+                        </strong>
+                        <p className="sub">
+                          {[
+                            lastScan.product.manufacturer,
+                            packSize,
+                            formatSourceLabel(
+                              lastScan.product.source,
+                              lastScan.product.source_name_he,
+                              health?.chains,
+                            ),
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </p>
+                      </div>
+                      <div className="stepper">
                         <button
                           type="button"
-                          className="ghost-btn"
+                          className="step-btn"
+                          aria-label="הפחת יחידה"
+                          onClick={() =>
+                            void handleQuickAdjust(lastScan.code, -1)
+                          }
+                        >
+                          −
+                        </button>
+                        <span className="step-val">
+                          {lastScan.inventory?.quantity ?? 0}
+                        </span>
+                        <button
+                          type="button"
+                          className="step-btn"
+                          aria-label="הוסף יחידה"
                           onClick={() =>
                             void handleQuickAdjust(
                               lastScan.code,
-                              -lastScan.appliedDelta,
+                              1,
+                              lastScan.inventory?.location ?? scanLocation,
                             )
                           }
                         >
-                          בטל
+                          +
                         </button>
+                      </div>
+                    </div>
+
+                    <div className="scan-result-foot">
+                      <span className="tag-muted">
+                        {lastScan.inventory?.location ?? scanLocation}
+                      </span>
+                      {lastScan.appliedDelta !== 0 && (
+                        <div className="undo-group">
+                          <span
+                            className={`delta-text ${lastScan.appliedDelta > 0 ? "in" : "out"}`}
+                          >
+                            {lastScan.appliedDelta > 0
+                              ? "נוסף +1 למלאי"
+                              : "ירד −1 מהמלאי"}
+                          </span>
+                          <button
+                            type="button"
+                            className="text-action"
+                            onClick={() =>
+                              void handleQuickAdjust(
+                                lastScan.code,
+                                -lastScan.appliedDelta,
+                              )
+                            }
+                          >
+                            בטל
+                          </button>
+                        </div>
                       )}
                     </div>
-                  </div>
-                )}
-
-                <p className="barcode-display" dir="ltr">
-                  {lastScan.code}
-                </p>
-                <p className="meta">
-                  {formatScanLabel(lastScan.code)}
-                  {valid === false && " — ספרת ביקורת לא תקינה"}
-                  {" · "}
-                  {lastScan.format}
-                  {lastScan.ms > 0 && ` · ${lastScan.ms}ms`}
-                  {lastScan.lookupMs !== undefined &&
-                    ` · חיפוש ${lastScan.lookupMs}ms`}
-                </p>
-
-                {!lastScan.loading && !lastScan.product && (
+                  </>
+                ) : (
                   <form
-                    className="manual-add"
+                    className="add-unknown"
                     onSubmit={(e) => void handleSaveManualProduct(e)}
                   >
-                    <p className="meta">הוסף מוצר חדש לקטלוג:</p>
+                    <div>
+                      <strong className="product-title">מוצר חדש</strong>
+                      <p className="sub">
+                        הברקוד לא נמצא בקטלוג — הוסף שם פעם אחת ונזכור אותו
+                      </p>
+                    </div>
                     <input
                       type="text"
-                      placeholder="שם המוצר (חובה)"
+                      placeholder="שם המוצר"
                       value={newName}
                       onChange={(e) => setNewName(e.target.value)}
                       required
                     />
-                    <div className="manual-row">
+                    <div className="two-col">
                       <input
                         type="text"
-                        placeholder="יצרן / מותג"
+                        placeholder="מותג (אופציונלי)"
                         value={newManufacturer}
                         onChange={(e) => setNewManufacturer(e.target.value)}
                       />
@@ -590,59 +732,42 @@ export default function App() {
                     </div>
                     <button
                       type="submit"
-                      className="primary"
+                      className="btn-solid"
                       disabled={savingProduct}
                     >
                       {savingProduct
                         ? "שומר..."
                         : scanMode === "in"
-                          ? "שמור והוסף למזווה (+1)"
-                          : "שמור לקטלוג"}
+                          ? "שמור והוסף למזווה"
+                          : "שמור מוצר"}
                     </button>
                   </form>
                 )}
               </div>
             )}
-
-            <div className="result-card">
-              <strong>חיפוש / הזנת ברקוד ידנית</strong>
-              <form
-                className="manual-row"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleManualLookup(manualCode);
-                }}
-              >
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  dir="ltr"
-                  placeholder={TEST_BARCODE}
-                  value={manualCode}
-                  onChange={(e) => setManualCode(e.target.value)}
-                />
-                <button type="submit">חפש</button>
-              </form>
-            </div>
           </section>
         )}
 
         {tab === "pantry" && (
-          <section className="tab-panel">
-            <input
-              type="search"
-              className="search-input"
-              placeholder="חפש מוצר לפי שם, מותג או ברקוד..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
+          <section className="stack">
+            <div className="search-field">
+              <span className="search-icon" aria-hidden>
+                <IconSearch />
+              </span>
+              <input
+                type="search"
+                placeholder="חיפוש במזווה..."
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </div>
 
-            <div className="chips">
+            <div className="pill-row scroll">
               {["הכל", ...LOCATIONS].map((loc) => (
                 <button
                   key={loc}
                   type="button"
-                  className={`chip ${locationFilter === loc ? "active" : ""}`}
+                  className={`pill ${locationFilter === loc ? "active" : ""}`}
                   onClick={() => setLocationFilter(loc)}
                 >
                   {loc}
@@ -651,57 +776,77 @@ export default function App() {
             </div>
 
             {filteredInventory.length === 0 ? (
-              <div className="empty-state">
-                <p>אין עדיין מוצרים במזווה.</p>
-                <button
-                  type="button"
-                  className="primary"
-                  onClick={() => setTab("scan")}
-                >
-                  עבור לסריקה
-                </button>
+              <div className="empty-card">
+                <p className="empty-title">
+                  {inventory.length === 0
+                    ? "המזווה עדיין ריק"
+                    : "לא נמצאו מוצרים תואמים"}
+                </p>
+                <p className="sub">
+                  {inventory.length === 0
+                    ? "סרוק מוצרים מהמטבח והם יופיעו כאן אוטומטית"
+                    : "נסה לחפש שם אחר או להחליף מיקום"}
+                </p>
+                {inventory.length === 0 && (
+                  <button
+                    type="button"
+                    className="btn-solid"
+                    onClick={() => setTab("scan")}
+                  >
+                    עבור לסריקה
+                  </button>
+                )}
               </div>
             ) : (
-              <div className="item-list">
+              <div className="list-group">
                 {filteredInventory.map((item) => {
                   const pack = [item.pack_quantity, item.pack_unit]
                     .filter(Boolean)
                     .join(" ");
                   const expStatus = getExpiryStatus(item.expiry_date);
                   const isLow = item.quantity <= item.min_quantity;
-                  const isEditing = editingBarcode === item.barcode;
+                  const isOpen = expandedBarcode === item.barcode;
 
                   return (
-                    <article
-                      key={item.gtin14}
-                      className={`item-card ${item.quantity === 0 ? "out-of-stock" : ""}`}
-                    >
-                      <div className="item-main">
-                        <div className="item-info">
-                          <strong>{item.name || item.barcode}</strong>
-                          {(item.manufacturer || pack) && (
-                            <p className="meta">
-                              {[item.manufacturer, pack]
-                                .filter(Boolean)
-                                .join(" · ")}
-                            </p>
-                          )}
-                          <div className="badges">
-                            <span className="status-pill">{item.location}</span>
-                            {isLow && (
-                              <span className="status-pill warn">
-                                {item.quantity === 0 ? "אזל" : "מלאי נמוך"}
-                              </span>
-                            )}
-                            {item.expiry_date && (
-                              <span
-                                className={`status-pill ${expStatus === "expired" ? "danger" : expStatus === "soon" ? "warn" : ""}`}
-                              >
-                                תוקף: {item.expiry_date}
-                              </span>
-                            )}
+                    <article key={item.gtin14} className="list-row">
+                      <div className="row-main">
+                        <button
+                          type="button"
+                          className="row-tap"
+                          onClick={() =>
+                            setExpandedBarcode(isOpen ? null : item.barcode)
+                          }
+                        >
+                          <div className="row-title-line">
+                            <strong className="row-title">
+                              {item.name || item.barcode}
+                            </strong>
+                            <IconChevron open={isOpen} />
                           </div>
-                        </div>
+                          <div className="row-meta">
+                            {[item.manufacturer, pack, item.location]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </div>
+                          {(isLow || item.expiry_date) && (
+                            <div className="row-tags">
+                              {isLow && (
+                                <span
+                                  className={`mini-tag ${item.quantity === 0 ? "danger" : "warn"}`}
+                                >
+                                  {item.quantity === 0 ? "אזל" : "עומד להיגמר"}
+                                </span>
+                              )}
+                              {item.expiry_date && (
+                                <span
+                                  className={`mini-tag ${expStatus === "expired" ? "danger" : expStatus === "soon" ? "warn" : ""}`}
+                                >
+                                  תוקף {formatExpiryLabel(item.expiry_date)}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </button>
 
                         <div className="stepper">
                           <button
@@ -728,69 +873,66 @@ export default function App() {
                         </div>
                       </div>
 
-                      <div className="item-footer">
-                        <button
-                          type="button"
-                          className="link-btn"
-                          onClick={() =>
-                            setEditingBarcode(isEditing ? null : item.barcode)
-                          }
-                        >
-                          {isEditing ? "סגור עריכה" : "ערוך מיקום / תוקף / מינימום"}
-                        </button>
-                      </div>
-
-                      {isEditing && (
-                        <div className="edit-drawer">
-                          <label>
-                            מיקום
-                            <select
-                              value={item.location}
-                              onChange={(e) =>
-                                void handleUpdateItem(item.barcode, {
-                                  location: e.target.value,
-                                })
-                              }
-                            >
+                      {isOpen && (
+                        <div className="row-drawer">
+                          <div className="drawer-field">
+                            <span>מיקום</span>
+                            <div className="pill-row">
                               {LOCATIONS.map((loc) => (
-                                <option key={loc} value={loc}>
+                                <button
+                                  key={loc}
+                                  type="button"
+                                  className={`pill sm ${item.location === loc ? "active" : ""}`}
+                                  onClick={() =>
+                                    void handleUpdateItem(item.barcode, {
+                                      location: loc,
+                                    })
+                                  }
+                                >
                                   {loc}
-                                </option>
+                                </button>
                               ))}
-                            </select>
-                          </label>
-                          <label>
-                            מינימום לרשימת קניות
-                            <input
-                              type="number"
-                              min={0}
-                              step={1}
-                              value={item.min_quantity}
-                              onChange={(e) =>
-                                void handleUpdateItem(item.barcode, {
-                                  min_quantity: Math.max(0, Number(e.target.value)),
-                                })
-                              }
-                            />
-                          </label>
-                          <label>
-                            תאריך תפוגה
-                            <input
-                              type="date"
-                              value={item.expiry_date ?? ""}
-                              onChange={(e) =>
-                                void handleUpdateItem(item.barcode, {
-                                  expiry_date: e.target.value || null,
-                                })
-                              }
-                            />
-                          </label>
+                            </div>
+                          </div>
+
+                          <div className="two-col">
+                            <label className="drawer-field">
+                              <span>התראת קנייה מתחת ל-</span>
+                              <input
+                                type="number"
+                                min={0}
+                                step={1}
+                                value={item.min_quantity}
+                                onChange={(e) =>
+                                  void handleUpdateItem(item.barcode, {
+                                    min_quantity: Math.max(
+                                      0,
+                                      Number(e.target.value),
+                                    ),
+                                  })
+                                }
+                              />
+                            </label>
+                            <label className="drawer-field">
+                              <span>תאריך תפוגה</span>
+                              <input
+                                type="date"
+                                value={item.expiry_date ?? ""}
+                                onChange={(e) =>
+                                  void handleUpdateItem(item.barcode, {
+                                    expiry_date: e.target.value || null,
+                                  })
+                                }
+                              />
+                            </label>
+                          </div>
+
                           <button
                             type="button"
-                            className="danger-btn"
+                            className="btn-delete"
                             onClick={() => void handleDeleteItem(item.barcode)}
                           >
-                            מחק מהמזווה
+                            הסר מהמזווה
                           </button>
                         </div>
                       )}
@@ -803,59 +945,45 @@ export default function App() {
         )}
 
         {tab === "shopping" && (
-          <section className="tab-panel">
-            <div className="shopping-header">
-              <div>
-                <strong>רשימת קניות אוטומטית</strong>
-                <p className="meta">
-                  מוצרים שהגיעו לכמות המינימום או אזלו מהמלאי
+          <section className="stack">
+            {shoppingItems.length === 0 ? (
+              <div className="empty-card">
+                <p className="empty-title">הכל מסודר במזווה</p>
+                <p className="sub">
+                  כשמוצר ירד מתחת לכמות המינימום או ייגמר, הוא יופיע כאן אוטומטית
                 </p>
               </div>
-              {shoppingItems.length > 0 && (
-                <button
-                  type="button"
-                  className="primary"
-                  onClick={() => void handleCopyShoppingList()}
-                >
-                  {copiedNotice ? "הועתק!" : "העתק רשימה"}
-                </button>
-              )}
-            </div>
-
-            {shoppingItems.length === 0 ? (
-              <div className="empty-state">
-                <p>המזווה מלא! אין כרגע מוצרים חסרים.</p>
-              </div>
             ) : (
-              <div className="item-list">
+              <div className="list-group">
                 {shoppingItems.map((item) => {
                   const pack = [item.pack_quantity, item.pack_unit]
                     .filter(Boolean)
                     .join(" ");
                   return (
-                    <article key={item.gtin14} className="item-card">
-                      <div className="item-main">
-                        <div className="item-info">
-                          <strong>{item.name || item.barcode}</strong>
-                          <p className="meta">
-                            {[
-                              item.manufacturer,
-                              pack,
-                              `במלאי: ${item.quantity} (מינימום ${item.min_quantity})`,
-                            ]
-                              .filter(Boolean)
-                              .join(" · ")}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          className="primary"
-                          onClick={() =>
-                            void handleQuickAdjust(item.barcode, 1)
-                          }
-                        >
-                          נקנה (+1)
-                        </button>
+                    <article key={item.gtin14} className="list-row shopping-row">
+                      <button
+                        type="button"
+                        className="check-circle"
+                        aria-label={`סמן ${item.name || item.barcode} כנקנה`}
+                        onClick={() => void handleQuickAdjust(item.barcode, 1)}
+                      >
+                        <IconCheck />
+                      </button>
+                      <div className="shopping-info">
+                        <strong className="row-title">
+                          {item.name || item.barcode}
+                        </strong>
+                        <p className="row-meta">
+                          {[
+                            item.manufacturer,
+                            pack,
+                            item.quantity === 0
+                              ? "אזל מהמלאי"
+                              : `נשארו ${item.quantity}`,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </p>
                       </div>
                     </article>
                   );
@@ -872,7 +1000,10 @@ export default function App() {
           className={tab === "scan" ? "active" : ""}
           onClick={() => setTab("scan")}
         >
-          <span>סריקה</span>
+          <span className="nav-icon">
+            <IconScan />
+          </span>
+          <span className="nav-label">סריקה</span>
         </button>
         <button
           type="button"
@@ -882,8 +1013,11 @@ export default function App() {
             void refreshData();
           }}
         >
-          <span>מזווה</span>
-          {inStockCount > 0 && <span className="nav-badge">{inStockCount}</span>}
+          <span className="nav-icon">
+            <IconPantry />
+            {inStockCount > 0 && <span className="dot-count">{inStockCount}</span>}
+          </span>
+          <span className="nav-label">מזווה</span>
         </button>
         <button
           type="button"
@@ -893,10 +1027,13 @@ export default function App() {
             void refreshData();
           }}
         >
-          <span>קניות</span>
-          {shoppingItems.length > 0 && (
-            <span className="nav-badge warn">{shoppingItems.length}</span>
-          )}
+          <span className="nav-icon">
+            <IconCart />
+            {shoppingItems.length > 0 && (
+              <span className="dot-count warn">{shoppingItems.length}</span>
+            )}
+          </span>
+          <span className="nav-label">קניות</span>
         </button>
       </nav>
     </div>

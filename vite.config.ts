@@ -21,8 +21,8 @@ export default defineConfig({
         dir: "rtl",
         start_url: "/",
         display: "standalone",
-        background_color: "#f1f5f9",
-        theme_color: "#0f766e",
+        background_color: "#F6F4EF",
+        theme_color: "#F6F4EF",
         icons: [
           {
             src: "/icon.svg",
