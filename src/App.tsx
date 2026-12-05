@@ -1,6 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AccountPage } from "./components/AccountPage";
+import { LandingPage } from "./components/LandingPage";
+import { LegalModal, type LegalDoc } from "./components/LegalModal";
+import { PaywallCard } from "./components/PaywallCard";
+import { ReceiptScanner } from "./components/ReceiptScanner";
+import {
+  fetchInvitePreview,
+  fetchMe,
+  joinHousehold,
+  type InvitePreview,
+  type MeResponse,
+} from "./lib/auth";
 import { isValidEan13 } from "./lib/barcodes";
 import {
+  ApiError,
+  addManualItem,
   adjustInventory,
   deleteInventoryItem,
   fetchCatalogHealth,
@@ -19,7 +33,7 @@ import {
 } from "./lib/products";
 import { useZxingScanner } from "./scanners/useZxingScanner";
 
-type Tab = "scan" | "pantry" | "shopping";
+type Tab = "scan" | "pantry" | "shopping" | "account";
 type ScanMode = "in" | "out" | "check";
 
 type LastScan = {
@@ -32,7 +46,9 @@ type LastScan = {
   inventory: InventoryItem | null;
 };
 
-function getExpiryStatus(expiryDate: string | null): "expired" | "soon" | "ok" | null {
+function getExpiryStatus(
+  expiryDate: string | null,
+): "expired" | "soon" | "ok" | null {
   if (!expiryDate) {
     return null;
   }
@@ -93,6 +109,15 @@ function IconCart() {
   );
 }
 
+function IconUser() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="12" cy="8" r="4" />
+      <path d="M4 20c1.5-3.6 4.5-5.5 8-5.5s6.5 1.9 8 5.5" />
+    </svg>
+  );
+}
+
 function IconSearch() {
   return (
     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -148,11 +173,50 @@ function IconChevron({ open }: { open: boolean }) {
   );
 }
 
+function detectInitialLegalDoc(): LegalDoc | null {
+  const p = window.location.pathname.toLowerCase();
+  if (p === "/privacy") return "privacy";
+  if (p === "/terms") return "terms";
+  return null;
+}
+
+const QUICK_FRESH_ITEMS = [
+  "ביצים",
+  "עגבניות",
+  "מלפפונים",
+  "בצל",
+  "שום",
+  "תפוחי אדמה",
+  "גזר",
+  "פלפל",
+  "חסה",
+  "לימון",
+  "פטרוזיליה",
+  "כוסברה",
+  "אבוקדו",
+  "בננות",
+  "תפוחים",
+] as const;
+
 export default function App() {
   const videoRef = useRef<HTMLVideoElement>(null);
+
+  // Auth, billing, invite & legal state
+  const [me, setMe] = useState<MeResponse | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [billingSuccessNotice, setBillingSuccessNotice] = useState(false);
+  const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
+  const [mergeOnJoin, setMergeOnJoin] = useState(true);
+  const [joiningInvite, setJoiningInvite] = useState(false);
+  const [legalDoc, setLegalDoc] = useState<LegalDoc | null>(() =>
+    detectInitialLegalDoc(),
+  );
+  const [actionError, setActionError] = useState<string | null>(null);
+
   const [tab, setTab] = useState<Tab>("scan");
   const [scanMode, setScanMode] = useState<ScanMode>("in");
-  const [scanLocation, setScanLocation] = useState<string>("מזווה");
+  const [scanLocation, setScanLocation] = useState<string>("אוטומטי");
   const [health, setHealth] = useState<CatalogHealth | null>(null);
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [lastScan, setLastScan] = useState<LastScan | null>(null);
@@ -165,11 +229,23 @@ export default function App() {
   const [newQuantity, setNewQuantity] = useState("");
   const [savingProduct, setSavingProduct] = useState(false);
 
+  // Non-barcode item quick-add sheet & receipt photo scanner
+  const [showQuickAdd, setShowQuickAdd] = useState(false);
+  const [quickItemName, setQuickItemName] = useState("");
+  const [quickItemQty, setQuickItemQty] = useState("1");
+  const [quickItemLocation, setQuickItemLocation] = useState("אוטומטי");
+  const [addingQuickItem, setAddingQuickItem] = useState(false);
+  const [showReceiptScanner, setShowReceiptScanner] = useState(false);
+  const [receiptImportNotice, setReceiptImportNotice] = useState<number | null>(
+    null,
+  );
+
   // Pantry filters & inline edit
   const [search, setSearch] = useState("");
   const [locationFilter, setLocationFilter] = useState<string>("הכל");
   const [expandedBarcode, setExpandedBarcode] = useState<string | null>(null);
   const [copiedNotice, setCopiedNotice] = useState(false);
+  const [recipePromptCopied, setRecipePromptCopied] = useState(false);
 
   const lastCodeRef = useRef("");
   const lastAtRef = useRef(0);
@@ -185,20 +261,94 @@ export default function App() {
     scanLocationRef.current = scanLocation;
   }, [scanLocation]);
 
-  const refreshData = useCallback(async () => {
-    const [h, items] = await Promise.all([
-      fetchCatalogHealth(),
-      fetchInventory().catch(() => [] as InventoryItem[]),
-    ]);
-    if (h) {
-      setHealth(h);
+  const refreshSession = useCallback(async () => {
+    try {
+      const [session, h] = await Promise.all([
+        fetchMe(),
+        fetchCatalogHealth(),
+      ]);
+      setMe(session);
+      if (h) {
+        setHealth(h);
+      }
+      if (session.authenticated && session.entitlement.hasAccess) {
+        const items = await fetchInventory().catch(() => [] as InventoryItem[]);
+        setInventory(items);
+      } else {
+        setInventory([]);
+        setLastScan(null);
+      }
+    } catch {
+      setActionError("שגיאה בחיבור לשרת. נסה לרענן.");
+    } finally {
+      setAuthLoading(false);
     }
-    setInventory(items);
   }, []);
 
+  const refreshData = useCallback(async () => {
+    if (!me?.authenticated || !me.entitlement.hasAccess) {
+      return;
+    }
+    try {
+      const [h, items] = await Promise.all([
+        fetchCatalogHealth(),
+        fetchInventory(),
+      ]);
+      if (h) {
+        setHealth(h);
+      }
+      setInventory(items);
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 402)) {
+        void refreshSession();
+      }
+    }
+  }, [me, refreshSession]);
+
+  // Bootstrap session + inspect query params (?auth_error=..., ?billing=success, ?invite=...)
   useEffect(() => {
-    void refreshData();
-  }, [refreshData]);
+    const params = new URLSearchParams(window.location.search);
+    const errParam = params.get("auth_error");
+    const billingParam = params.get("billing");
+    const inviteParam = params.get("invite");
+    if (errParam) {
+      setAuthError(errParam);
+    }
+    if (billingParam === "success") {
+      setBillingSuccessNotice(true);
+      setTab("account");
+    }
+    if (inviteParam) {
+      void fetchInvitePreview(inviteParam).then((preview) => {
+        if (preview) {
+          setInvitePreview(preview);
+        }
+      });
+    }
+    if (errParam || billingParam || inviteParam) {
+      const cleanUrl = window.location.pathname || "/";
+      window.history.replaceState({}, "", cleanUrl);
+    }
+    void refreshSession();
+  }, [refreshSession]);
+
+  // If returning from checkout, poll briefly so Lemon Squeezy webhook updates reflect live
+  useEffect(() => {
+    if (!billingSuccessNotice) {
+      return;
+    }
+    if (me?.authenticated && me.entitlement.status === "active") {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void refreshSession();
+    }, 2500);
+    const stop = window.setTimeout(() => window.clearInterval(timer), 15000);
+    return () => {
+      window.clearInterval(timer);
+      window.clearTimeout(stop);
+    };
+  }, [billingSuccessNotice, me, refreshSession]);
 
   // Keep iOS Safari Web Audio unlocked on any touch/click or returning from background.
   useEffect(() => {
@@ -220,11 +370,25 @@ export default function App() {
 
   const zxing = useZxingScanner(videoRef);
 
+  const hasAccess = Boolean(me?.authenticated && me.entitlement.hasAccess);
+
   useEffect(() => {
-    if (tab !== "scan" && zxing.active) {
+    if ((tab !== "scan" || !hasAccess) && zxing.active) {
       zxing.stop();
     }
-  }, [tab, zxing]);
+  }, [tab, hasAccess, zxing]);
+
+  const handleApiFailure = useCallback(
+    (err: unknown) => {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 402)) {
+        void refreshSession();
+        return;
+      }
+      setActionError("הפעולה נכשלה. בדוק חיבור לאינטרנט ונסה שוב.");
+      window.setTimeout(() => setActionError(null), 3500);
+    },
+    [refreshSession],
+  );
 
   const resolveBarcode = useCallback(
     async (
@@ -251,54 +415,62 @@ export default function App() {
         inventory: null,
       });
 
-      const { product, inventory: existingInv } = await lookupProduct(code);
+      try {
+        const { product, inventory: existingInv } = await lookupProduct(code);
 
-      let updatedInv = existingInv;
-      let appliedDelta = 0;
+        let updatedInv = existingInv;
+        let appliedDelta = 0;
 
-      if (product && mode !== "check") {
-        appliedDelta = mode === "in" ? 1 : -1;
-        try {
-          updatedInv = await adjustInventory({
-            barcode: code,
-            delta: appliedDelta,
-            location: mode === "in" ? location : undefined,
-            engine: sourceMode,
-            ms,
-          });
-          void refreshData();
-        } catch {
-          appliedDelta = 0;
+        if (product && mode !== "check") {
+          appliedDelta = mode === "in" ? 1 : -1;
+          try {
+            updatedInv = await adjustInventory({
+              barcode: code,
+              delta: appliedDelta,
+              location: mode === "in" ? location : undefined,
+              engine: sourceMode,
+              ms,
+            });
+            void refreshData();
+          } catch (err) {
+            appliedDelta = 0;
+            handleApiFailure(err);
+          }
         }
+
+        playScanBeep(Boolean(product));
+
+        void logScanToServer({
+          barcode: code,
+          engine: sourceMode,
+          format,
+          ms,
+          validEan13: isValidEan13(code),
+          productName: product?.name ?? null,
+          productSource: product?.source ?? null,
+        });
+
+        if (seq !== lookupSeqRef.current) {
+          return;
+        }
+
+        setLastScan({
+          code,
+          sourceMode,
+          scanMode: mode,
+          appliedDelta,
+          loading: false,
+          product,
+          inventory: updatedInv,
+        });
+      } catch (err) {
+        if (seq === lookupSeqRef.current) {
+          setLastScan(null);
+        }
+        handleApiFailure(err);
       }
-
-      playScanBeep(Boolean(product));
-
-      void logScanToServer({
-        barcode: code,
-        engine: sourceMode,
-        format,
-        ms,
-        validEan13: isValidEan13(code),
-        productName: product?.name ?? null,
-        productSource: product?.source ?? null,
-      });
-
-      if (seq !== lookupSeqRef.current) {
-        return;
-      }
-
-      setLastScan({
-        code,
-        sourceMode,
-        scanMode: mode,
-        appliedDelta,
-        loading: false,
-        product,
-        inventory: updatedInv,
-      });
     },
-    [refreshData],
+    [refreshData, handleApiFailure],
   );
 
   const onHit = useCallback(
@@ -332,36 +504,95 @@ export default function App() {
     setShowManualInput(false);
   };
 
-  const handleQuickAdjust = async (barcode: string, delta: number, location?: string) => {
-    const item = await adjustInventory({ barcode, delta, location, engine: "ui" });
-    setLastScan((prev) =>
-      prev && prev.code === barcode
-        ? { ...prev, inventory: item, appliedDelta: 0 }
-        : prev,
-    );
-    await refreshData();
+  const handleQuickAdjust = async (
+    barcode: string,
+    delta: number,
+    location?: string,
+  ) => {
+    try {
+      const item = await adjustInventory({ barcode, delta, location, engine: "ui" });
+      setLastScan((prev) =>
+        prev && prev.code === barcode
+          ? { ...prev, inventory: item, appliedDelta: 0 }
+          : prev,
+      );
+      await refreshData();
+    } catch (err) {
+      handleApiFailure(err);
+    }
   };
 
   const handleUpdateItem = async (
     barcode: string,
     patch: Parameters<typeof updateInventoryItem>[1],
   ) => {
-    const item = await updateInventoryItem(barcode, patch);
-    setLastScan((prev) =>
-      prev && prev.code === barcode ? { ...prev, inventory: item } : prev,
-    );
-    await refreshData();
+    try {
+      const item = await updateInventoryItem(barcode, patch);
+      setLastScan((prev) =>
+        prev && prev.code === barcode ? { ...prev, inventory: item } : prev,
+      );
+      await refreshData();
+    } catch (err) {
+      handleApiFailure(err);
+    }
   };
 
   const handleDeleteItem = async (barcode: string) => {
-    await deleteInventoryItem(barcode);
-    if (expandedBarcode === barcode) {
-      setExpandedBarcode(null);
+    try {
+      await deleteInventoryItem(barcode);
+      if (expandedBarcode === barcode) {
+        setExpandedBarcode(null);
+      }
+      setLastScan((prev) =>
+        prev && prev.code === barcode ? { ...prev, inventory: null } : prev,
+      );
+      await refreshData();
+    } catch (err) {
+      handleApiFailure(err);
     }
-    setLastScan((prev) =>
-      prev && prev.code === barcode ? { ...prev, inventory: null } : prev,
-    );
-    await refreshData();
+  };
+
+  const handleAddQuickItem = async (
+    nameToAdd: string,
+    qtyNum?: number,
+    loc?: string,
+  ) => {
+    const cleaned = nameToAdd.trim();
+    if (!cleaned) {
+      return;
+    }
+    setAddingQuickItem(true);
+    try {
+      await addManualItem({
+        name: cleaned,
+        quantity: qtyNum ?? Math.max(1, Number(quickItemQty) || 1),
+        location: loc ?? quickItemLocation,
+      });
+      setQuickItemName("");
+      setQuickItemQty("1");
+      await refreshData();
+    } catch (err) {
+      handleApiFailure(err);
+    } finally {
+      setAddingQuickItem(false);
+    }
+  };
+
+  const handleJoinInvite = async () => {
+    if (!invitePreview) {
+      return;
+    }
+    setJoiningInvite(true);
+    try {
+      await joinHousehold(invitePreview.code, mergeOnJoin);
+      setInvitePreview(null);
+      await refreshSession();
+      setTab("pantry");
+    } catch (err) {
+      handleApiFailure(err);
+    } finally {
+      setJoiningInvite(false);
+    }
   };
 
   const handleSaveManualProduct = async (e: React.FormEvent) => {
@@ -396,6 +627,8 @@ export default function App() {
           : prev,
       );
       await refreshData();
+    } catch (err) {
+      handleApiFailure(err);
     } finally {
       setSavingProduct(false);
     }
@@ -431,6 +664,54 @@ export default function App() {
     [inventory],
   );
 
+  const buildRecipePrompt = useCallback(
+    (maxItems = 80) => {
+      const inStock = inventory.filter((i) => i.quantity > 0);
+      const expiring = inStock.filter((i) => {
+        const st = getExpiryStatus(i.expiry_date);
+        return st === "expired" || st === "soon";
+      });
+      const byLoc = new Map<string, string[]>();
+      for (const item of inStock.slice(0, maxItems)) {
+        const loc = item.location || "מזווה";
+        const label = `${item.name || item.barcode}${item.quantity > 1 ? ` (×${item.quantity})` : ""}`;
+        const list = byLoc.get(loc) ?? [];
+        list.push(label);
+        byLoc.set(loc, list);
+      }
+      const sections: string[] = [];
+      if (expiring.length > 0) {
+        sections.push(
+          `עומד לפוג בקרוב: ${expiring.map((i) => i.name || i.barcode).join(", ")}`,
+        );
+      }
+      for (const [loc, list] of byLoc) {
+        sections.push(`${loc}: ${list.join(", ")}`);
+      }
+      return `אלו המצרכים שיש לי עכשיו בבית (מאפליקציית אל תקנה):\n${sections.join("\n")}\n\nהצע לי 3 מתכונים פרקטיים לארוחת ערב ממה שכבר יש בבית (תעדף דברים שעומדים לפוג). לכל מתכון ציין אם חסר משהו קטן לקנייה.`;
+    },
+    [inventory],
+  );
+
+  const handleOpenAiRecipes = (target: "chatgpt" | "claude") => {
+    const prompt = buildRecipePrompt(45);
+    const url =
+      target === "chatgpt"
+        ? `https://chatgpt.com/?q=${encodeURIComponent(prompt)}`
+        : `https://claude.ai/new?q=${encodeURIComponent(prompt)}`;
+    window.open(url, "_blank", "noopener,noreferrer");
+  };
+
+  const handleCopyRecipePrompt = async () => {
+    try {
+      await navigator.clipboard.writeText(buildRecipePrompt(120));
+      setRecipePromptCopied(true);
+      window.setTimeout(() => setRecipePromptCopied(false), 2200);
+    } catch {
+      // clipboard blocked
+    }
+  };
+
   const handleCopyShoppingList = async () => {
     const lines = shoppingItems.map((item) => {
       const needed = Math.max(
@@ -451,30 +732,124 @@ export default function App() {
     }
   };
 
+  const handleCloseLegal = () => {
+    setLegalDoc(null);
+    if (
+      window.location.pathname === "/privacy" ||
+      window.location.pathname === "/terms"
+    ) {
+      window.history.replaceState({}, "", "/");
+    }
+  };
+
+  if (authLoading) {
+    return (
+      <div className="shell">
+        <main className="app boot-screen">
+          <img src="/icon.svg" alt="מזווה" width={52} height={52} />
+          <p className="sub">טוען את המזווה שלך...</p>
+        </main>
+      </div>
+    );
+  }
+
+  if (!me?.authenticated) {
+    return (
+      <>
+        <LandingPage
+          productCount={health?.productCount ?? 0}
+          chainCount={health?.chainCount ?? 0}
+          googleAuthConfigured={me?.googleAuthConfigured ?? false}
+          billingEnabled={me?.billingEnabled ?? false}
+          devAuthEnabled={me?.devAuthEnabled ?? false}
+          authError={authError}
+          invitePreview={invitePreview}
+          onSignedIn={async () => {
+            setAuthError(null);
+            await refreshSession();
+          }}
+          onOpenLegal={setLegalDoc}
+        />
+        {legalDoc && (
+          <LegalModal
+            doc={legalDoc}
+            billingEnabled={me?.billingEnabled ?? false}
+            onClose={handleCloseLegal}
+          />
+        )}
+      </>
+    );
+  }
+
   const packSize = lastScan?.product
     ? [lastScan.product.quantity, lastScan.product.unit]
-        .filter(Boolean)
-        .join(" ")
+      .filter(Boolean)
+      .join(" ")
     : "";
 
   const headerTitle =
-    tab === "scan" ? "סריקה" : tab === "pantry" ? "המזווה שלי" : "רשימת קניות";
+    tab === "scan"
+      ? "סריקה"
+      : tab === "pantry"
+        ? me.household.name || "המזווה שלי"
+        : tab === "shopping"
+          ? "רשימת קניות"
+          : "אזור אישי";
+
+  const showTrialBanner =
+    me.billingEnabled &&
+    tab !== "account" &&
+    ((me.entitlement.status === "trialing" && me.entitlement.trialDaysLeft <= 4) ||
+      me.entitlement.status === "past_due");
+
+  const accountNeedsAttention =
+    me.billingEnabled &&
+    (me.entitlement.status === "expired" ||
+      me.entitlement.status === "past_due" ||
+      (me.entitlement.status === "trialing" && me.entitlement.trialDaysLeft <= 3));
 
   return (
     <div className="shell">
       <main className="app">
         <header className="topbar">
           <h1>{headerTitle}</h1>
-          {tab === "scan" && (
-            <button
-              type="button"
-              className="text-action"
-              onClick={() => setShowManualInput((v) => !v)}
-            >
-              {showManualInput ? "סגור" : "הקלד ברקוד"}
-            </button>
+          {tab === "scan" && hasAccess && (
+            <div className="topbar-actions">
+              <button
+                type="button"
+                className="text-action accent"
+                onClick={() => setShowReceiptScanner(true)}
+              >
+                סרוק קבלה
+              </button>
+              <button
+                type="button"
+                className="text-action"
+                onClick={() => setShowManualInput((v) => !v)}
+              >
+                {showManualInput ? "סגור" : "הקלד ברקוד"}
+              </button>
+            </div>
           )}
-          {tab === "shopping" && shoppingItems.length > 0 && (
+          {tab === "pantry" && hasAccess && (
+            <div className="topbar-actions">
+              <button
+                type="button"
+                className="text-action"
+                onClick={() => setShowReceiptScanner(true)}
+              >
+                קבלה
+              </button>
+              <button
+                type="button"
+                className="text-action accent"
+                onClick={() => setShowQuickAdd((v) => !v)}
+              >
+                {showQuickAdd ? "סגור" : "+ הוסף פריט"}
+              </button>
+            </div>
+          )}
+          {tab === "shopping" && hasAccess && shoppingItems.length > 0 && (
             <button
               type="button"
               className="text-action accent"
@@ -485,7 +860,75 @@ export default function App() {
           )}
         </header>
 
-        {tab === "scan" && (
+        {billingSuccessNotice && (
+          <div className="card notice-success" role="status">
+            <div className="notice-row">
+              <div>
+                <strong>
+                  {me.entitlement.status === "active"
+                    ? "המנוי שלך פעיל!"
+                    : "התשלום התקבל, מעדכן מנוי..."}
+                </strong>
+                <p className="sub">תודה שהצטרפת לאל תקנה.</p>
+              </div>
+              <button
+                type="button"
+                className="text-action"
+                onClick={() => setBillingSuccessNotice(false)}
+              >
+                סגור
+              </button>
+            </div>
+          </div>
+        )}
+
+        {receiptImportNotice !== null && (
+          <div className="card notice-success" role="status">
+            <div className="notice-row">
+              <strong>נוספו {receiptImportNotice} מוצרים מהקבלה למזווה ✓</strong>
+              <button
+                type="button"
+                className="text-action"
+                onClick={() => setReceiptImportNotice(null)}
+              >
+                סגור
+              </button>
+            </div>
+          </div>
+        )}
+
+        {actionError && (
+          <div className="card notice-error" role="alert">
+            <p className="sub">{actionError}</p>
+          </div>
+        )}
+
+        {showTrialBanner && (
+          <button
+            type="button"
+            className={`trial-banner ${me.entitlement.status === "past_due" ? "danger" : ""}`}
+            onClick={() => setTab("account")}
+          >
+            <span>
+              {me.entitlement.status === "past_due"
+                ? "יש בעיה בחיוב המנוי — לחץ לעדכון אמצעי תשלום"
+                : `נותרו ${me.entitlement.trialDaysLeft} ימים לניסיון החינם · $1/חודש להמשך`}
+            </span>
+            <strong>ניהול</strong>
+          </button>
+        )}
+
+        {!hasAccess && tab !== "account" && (
+          <section className="stack">
+            <PaywallCard
+              entitlement={me.entitlement}
+              billingConfigured={me.billingConfigured}
+              hasYearlyPlan={me.hasYearlyPlan}
+            />
+          </section>
+        )}
+
+        {hasAccess && tab === "scan" && (
           <section className="stack">
             <div className="segmented" role="group" aria-label="מצב סריקה">
               <button
@@ -591,8 +1034,8 @@ export default function App() {
             {scanMode === "in" && (
               <div className="location-strip" aria-label="מיקום אחסון">
                 <span className="strip-label">אחסון ב:</span>
-                <div className="pill-row">
-                  {LOCATIONS.map((loc) => (
+                <div className="pill-row scroll">
+                  {["אוטומטי", ...LOCATIONS].map((loc) => (
                     <button
                       key={loc}
                       type="button"
@@ -706,7 +1149,7 @@ export default function App() {
                     <div>
                       <strong className="product-title">מוצר חדש</strong>
                       <p className="sub">
-                        הברקוד לא נמצא בקטלוג — הוסף שם פעם אחת ונזכור אותו
+                        הברקוד לא נמצא בקטלוג — הוסף שם פעם אחת ונזכור אותו עבורך
                       </p>
                     </div>
                     <input
@@ -748,8 +1191,75 @@ export default function App() {
           </section>
         )}
 
-        {tab === "pantry" && (
+        {hasAccess && tab === "pantry" && (
           <section className="stack">
+            {showQuickAdd && (
+              <form
+                className="card stack-sm"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleAddQuickItem(quickItemName);
+                }}
+              >
+                <div>
+                  <strong className="product-title">הוספת פריט ללא ברקוד</strong>
+                  <p className="sub">ירקות, פירות, ביצים, תבלינים ועוד — למיקום אוטומטי</p>
+                </div>
+                <div className="inline-search">
+                  <input
+                    type="text"
+                    placeholder="שם הפריט (למשל עגבניות, ביצים...)"
+                    value={quickItemName}
+                    onChange={(e) => setQuickItemName(e.target.value)}
+                    required
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    max={99}
+                    className="qty-input"
+                    aria-label="כמות"
+                    value={quickItemQty}
+                    onChange={(e) => setQuickItemQty(e.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    className="btn-solid"
+                    disabled={addingQuickItem || !quickItemName.trim()}
+                  >
+                    הוסף
+                  </button>
+                </div>
+                <div className="pill-row scroll">
+                  {["אוטומטי", ...LOCATIONS].map((loc) => (
+                    <button
+                      key={loc}
+                      type="button"
+                      className={`pill sm ${quickItemLocation === loc ? "active" : ""}`}
+                      onClick={() => setQuickItemLocation(loc)}
+                    >
+                      {loc}
+                    </button>
+                  ))}
+                </div>
+                <div className="quick-chips">
+                  {QUICK_FRESH_ITEMS.map((chip) => (
+                    <button
+                      key={chip}
+                      type="button"
+                      className="chip-btn"
+                      disabled={addingQuickItem}
+                      onClick={() =>
+                        void handleAddQuickItem(chip, 1, "אוטומטי")
+                      }
+                    >
+                      + {chip}
+                    </button>
+                  ))}
+                </div>
+              </form>
+            )}
+
             <div className="search-field">
               <span className="search-icon" aria-hidden>
                 <IconSearch />
@@ -774,6 +1284,44 @@ export default function App() {
                 </button>
               ))}
             </div>
+
+            {inStockCount > 0 && (
+              <div className="ai-bar">
+                <div className="ai-bar-head">
+                  <strong>מה לבשל היום?</strong>
+                  <button
+                    type="button"
+                    className="text-action accent"
+                    onClick={() => setTab("account")}
+                  >
+                    חיבור MCP קבוע ›
+                  </button>
+                </div>
+                <div className="ai-bar-actions">
+                  <button
+                    type="button"
+                    className="chip-btn strong"
+                    onClick={() => handleOpenAiRecipes("chatgpt")}
+                  >
+                    פתח ב-ChatGPT
+                  </button>
+                  <button
+                    type="button"
+                    className="chip-btn strong"
+                    onClick={() => handleOpenAiRecipes("claude")}
+                  >
+                    פתח ב-Claude
+                  </button>
+                  <button
+                    type="button"
+                    className="chip-btn"
+                    onClick={() => void handleCopyRecipePrompt()}
+                  >
+                    {recipePromptCopied ? "הועתק ✓" : "העתק ל-Gemini / AI"}
+                  </button>
+                </div>
+              </div>
+            )}
 
             {filteredInventory.length === 0 ? (
               <div className="empty-card">
@@ -944,7 +1492,7 @@ export default function App() {
           </section>
         )}
 
-        {tab === "shopping" && (
+        {hasAccess && tab === "shopping" && (
           <section className="stack">
             {shoppingItems.length === 0 ? (
               <div className="empty-card">
@@ -992,6 +1540,26 @@ export default function App() {
             )}
           </section>
         )}
+
+        {tab === "account" && (
+          <AccountPage
+            user={me.user}
+            household={me.household}
+            entitlement={me.entitlement}
+            stats={{
+              totalItems: inventory.length || me.stats.totalItems,
+              inStockCount: hasAccess ? inStockCount : me.stats.inStockCount,
+              lowStockCount: hasAccess
+                ? shoppingItems.length
+                : me.stats.lowStockCount,
+            }}
+            billingEnabled={me.billingEnabled}
+            billingConfigured={me.billingConfigured}
+            hasYearlyPlan={me.hasYearlyPlan}
+            onRefreshSession={refreshSession}
+            onOpenLegal={setLegalDoc}
+          />
+        )}
       </main>
 
       <nav className="bottom-nav" aria-label="ניווט ראשי">
@@ -1015,7 +1583,9 @@ export default function App() {
         >
           <span className="nav-icon">
             <IconPantry />
-            {inStockCount > 0 && <span className="dot-count">{inStockCount}</span>}
+            {hasAccess && inStockCount > 0 && (
+              <span className="dot-count">{inStockCount}</span>
+            )}
           </span>
           <span className="nav-label">מזווה</span>
         </button>
@@ -1029,13 +1599,111 @@ export default function App() {
         >
           <span className="nav-icon">
             <IconCart />
-            {shoppingItems.length > 0 && (
+            {hasAccess && shoppingItems.length > 0 && (
               <span className="dot-count warn">{shoppingItems.length}</span>
             )}
           </span>
           <span className="nav-label">קניות</span>
         </button>
+        <button
+          type="button"
+          className={tab === "account" ? "active" : ""}
+          onClick={() => {
+            setTab("account");
+            void refreshSession();
+          }}
+        >
+          <span className="nav-icon">
+            {me.user.avatarUrl ? (
+              <img
+                src={me.user.avatarUrl}
+                alt=""
+                className="nav-avatar"
+                referrerPolicy="no-referrer"
+              />
+            ) : (
+              <IconUser />
+            )}
+            {accountNeedsAttention && <span className="dot-alert" />}
+          </span>
+          <span className="nav-label">אישי</span>
+        </button>
       </nav>
+
+      {showReceiptScanner && (
+        <ReceiptScanner
+          configured={me.receiptScannerConfigured}
+          onClose={() => setShowReceiptScanner(false)}
+          onImported={async (count) => {
+            await refreshData();
+            setTab("pantry");
+            setReceiptImportNotice(count);
+            window.setTimeout(() => setReceiptImportNotice(null), 5000);
+          }}
+        />
+      )}
+
+      {legalDoc && (
+        <LegalModal
+          doc={legalDoc}
+          billingEnabled={me.billingEnabled}
+          onClose={handleCloseLegal}
+        />
+      )}
+
+      {invitePreview && invitePreview.householdId !== me.household.id && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setInvitePreview(null)}
+        >
+          <div className="modal-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <h2>הזמנה למזווה משותף</h2>
+              <button
+                type="button"
+                className="text-action"
+                onClick={() => setInvitePreview(null)}
+              >
+                סגור
+              </button>
+            </div>
+            <div className="modal-body stack-sm">
+              <p>
+                <strong>{invitePreview.ownerName}</strong> מזמין אותך להצטרף
+                למזווה <strong>״{invitePreview.householdName}״</strong>.
+              </p>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={mergeOnJoin}
+                  onChange={(e) => setMergeOnJoin(e.target.checked)}
+                />
+                <span>אחד את הפריטים הקיימים שלי למזווה המשותף</span>
+              </label>
+              <div className="two-col" style={{ marginTop: "0.5rem" }}>
+                <button
+                  type="button"
+                  className="btn-outline"
+                  disabled={joiningInvite}
+                  onClick={() => setInvitePreview(null)}
+                >
+                  ביטול
+                </button>
+                <button
+                  type="button"
+                  className="btn-solid"
+                  disabled={joiningInvite}
+                  onClick={() => void handleJoinInvite()}
+                >
+                  {joiningInvite ? "מצטרף..." : "הצטרף למזווה"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

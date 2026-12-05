@@ -1,105 +1,165 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import fs from "node:fs";
-import { DATA_DIR, SCAN_LOG_PATH, getDb, toGtin14Key } from "./db.ts";
+import {
+  clearSessionCookie,
+  getAuthContext,
+  handleAuthRequest,
+  isBillingEnabled,
+  isDevAuthEnabled,
+  isGoogleAuthConfigured,
+  type AuthContext,
+} from "./auth.ts";
+import {
+  createCheckoutUrl,
+  getCustomerPortalUrl,
+  handleLemonSqueezyWebhook,
+  hasYearlyPlan,
+  isBillingConfigured,
+} from "./billing.ts";
+import { getDb, toGtin14Key } from "./db.ts";
+import {
+  createHouseholdInvite,
+  getInvitePreview,
+  joinHouseholdByInvite,
+  listHouseholdMembers,
+  removeOrLeaveHousehold,
+  revokeHouseholdInvites,
+} from "./households.ts";
+import { handleMcpRequest } from "./mcp.ts";
+import {
+  createUserApiToken,
+  handleMcpOAuthRequest,
+  listConnectedOAuthApps,
+  listUserApiTokens,
+  revokeConnectedOAuthApp,
+  revokeUserApiToken,
+} from "./mcpAuth.ts";
+import {
+  addManualPantryItem,
+  adjustHouseholdInventory,
+  getInventoryJoined,
+  listHouseholdInventory,
+  listShoppingItems,
+  lookupProductForHousehold,
+  type ProductRow,
+} from "./pantry.ts";
+import {
+  applyReceiptBatchImport,
+  isReceiptScannerConfigured,
+  parseReceiptImage,
+} from "./receipts.ts";
+import {
+  HttpError,
+  applySecurityHeaders,
+  checkRateLimit,
+  clampString,
+  getClientIp,
+  getRequestOrigin,
+  logEvent,
+  readJsonBody,
+  sendJson,
+  verifySameOrigin,
+} from "./security.ts";
 
-export type ProductRow = {
-  gtin14: string;
-  barcode: string;
-  name: string;
-  manufacturer: string | null;
-  quantity: string | null;
-  unit: string | null;
-  source: string;
-  source_name_he?: string | null;
-  updated_at: string;
-};
-
-export type InventoryJoinedRow = {
-  gtin14: string;
-  barcode: string;
-  quantity: number;
-  min_quantity: number;
-  location: string;
-  expiry_date: string | null;
-  notes: string | null;
-  updated_at: string;
-  name: string | null;
-  manufacturer: string | null;
-  pack_quantity: string | null;
-  pack_unit: string | null;
-  source: string | null;
-  source_name_he: string | null;
-};
-
-function sendJson(res: ServerResponse, status: number, body: unknown) {
-  res.statusCode = status;
-  res.setHeader("Content-Type", "application/json; charset=utf-8");
-  res.end(JSON.stringify(body));
+function requireAuth(
+  req: IncomingMessage,
+  res: ServerResponse,
+): AuthContext | null {
+  const auth = getAuthContext(req);
+  if (!auth) {
+    sendJson(res, 401, { error: "unauthorized" });
+    return null;
+  }
+  return auth;
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+function requireActiveEntitlement(
+  req: IncomingMessage,
+  res: ServerResponse,
+): AuthContext | null {
+  const auth = requireAuth(req, res);
+  if (!auth) {
+    return null;
   }
-  const raw = Buffer.concat(chunks).toString("utf8").trim();
-  if (!raw) {
-    return {};
+  if (!auth.entitlement.hasAccess) {
+    sendJson(res, 402, {
+      error: "subscription_required",
+      entitlement: auth.entitlement,
+    });
+    return null;
   }
-  return JSON.parse(raw) as Record<string, unknown>;
-}
-
-function getInventoryJoined(gtin14: string): InventoryJoinedRow | undefined {
-  const db = getDb();
-  return db
-    .prepare(
-      `SELECT
-         i.gtin14,
-         i.barcode,
-         i.quantity,
-         i.min_quantity,
-         i.location,
-         i.expiry_date,
-         i.notes,
-         i.updated_at,
-         p.name,
-         p.manufacturer,
-         p.quantity AS pack_quantity,
-         p.unit AS pack_unit,
-         p.source,
-         c.name_he AS source_name_he
-       FROM inventory_items i
-       LEFT JOIN products p ON p.gtin14 = i.gtin14
-       LEFT JOIN chains c ON c.slug = p.source
-       WHERE i.gtin14 = ?
-       LIMIT 1`,
-    )
-    .get(gtin14) as InventoryJoinedRow | undefined;
+  return auth;
 }
 
 export async function handleApiRequest(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<boolean> {
+  // Handle MCP OAuth 2.1 metadata/endpoints & Streamable HTTP /mcp first
+  if (await handleMcpOAuthRequest(req, res)) {
+    return true;
+  }
+  if (await handleMcpRequest(req, res)) {
+    return true;
+  }
+
+  applySecurityHeaders(req, res);
+
   const urlStr = req.url ?? "";
+  if (urlStr.startsWith("/auth/")) {
+    return handleAuthRequest(req, res);
+  }
   if (!urlStr.startsWith("/api/")) {
     return false;
   }
 
   const url = new URL(urlStr, "http://localhost");
   const pathname = url.pathname;
+  const method = req.method ?? "GET";
+  const ip = getClientIp(req);
 
   try {
-    if (req.method === "GET" && pathname === "/api/health") {
+    // Webhook endpoint uses HMAC signature verification instead of cookies/CSRF
+    if (method === "POST" && pathname === "/api/billing/webhook") {
+      const rl = checkRateLimit(`webhook:${ip}`, 120, 60_000);
+      if (!rl.allowed) {
+        sendJson(
+          res,
+          429,
+          { error: "rate_limited" },
+          { "Retry-After": String(rl.retryAfterSec) },
+        );
+        return true;
+      }
+      await handleLemonSqueezyWebhook(req, res);
+      return true;
+    }
+
+    // Same-origin CSRF check on all other mutating API requests
+    if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+      if (!verifySameOrigin(req)) {
+        sendJson(res, 403, { error: "csrf_rejected" });
+        return true;
+      }
+      const rl = checkRateLimit(`mutate:${ip}`, 120, 60_000);
+      if (!rl.allowed) {
+        sendJson(
+          res,
+          429,
+          { error: "rate_limited" },
+          { "Retry-After": String(rl.retryAfterSec) },
+        );
+        return true;
+      }
+    }
+
+    // Public catalog health (no user data exposed)
+    if (method === "GET" && pathname === "/api/health") {
       const db = getDb();
       const productRow = db
         .prepare("SELECT COUNT(*) AS count FROM products")
         .get() as { count: number };
       const chainRow = db
         .prepare("SELECT COUNT(*) AS count FROM chains WHERE product_count > 0")
-        .get() as { count: number };
-      const invRow = db
-        .prepare("SELECT COUNT(*) AS count FROM inventory_items WHERE quantity > 0")
         .get() as { count: number };
       const chains = db
         .prepare("SELECT slug, name_he FROM chains")
@@ -112,74 +172,356 @@ export async function handleApiRequest(
         ok: true,
         productCount: productRow.count,
         chainCount: chainRow.count,
-        inventoryCount: invRow.count,
         chains: chainMap,
+        googleAuthConfigured: isGoogleAuthConfigured(),
+        billingEnabled: isBillingEnabled(),
+        billingConfigured: isBillingConfigured(),
+        hasYearlyPlan: hasYearlyPlan(),
+        receiptScannerConfigured: isReceiptScannerConfigured(),
+        devAuthEnabled: isDevAuthEnabled(),
       });
       return true;
     }
 
-    if (req.method === "GET" && pathname.startsWith("/api/products/")) {
+    // Public invite preview (for landing screen before Google Sign-In)
+    if (method === "GET" && pathname.startsWith("/api/household/invite/")) {
+      const code = decodeURIComponent(
+        pathname.slice("/api/household/invite/".length),
+      ).trim();
+      const preview = getInvitePreview(code);
+      if (!preview) {
+        sendJson(res, 404, { error: "invite_invalid_or_expired" });
+        return true;
+      }
+      sendJson(res, 200, { invite: preview });
+      return true;
+    }
+
+    // Session & personal profile bootstrap
+    if (method === "GET" && pathname === "/api/me") {
+      const auth = getAuthContext(req);
+      const flags = {
+        googleAuthConfigured: isGoogleAuthConfigured(),
+        billingEnabled: isBillingEnabled(),
+        billingConfigured: isBillingConfigured(),
+        hasYearlyPlan: hasYearlyPlan(),
+        receiptScannerConfigured: isReceiptScannerConfigured(),
+        devAuthEnabled: isDevAuthEnabled(),
+      };
+
+      if (!auth) {
+        sendJson(res, 200, { authenticated: false, ...flags });
+        return true;
+      }
+
+      const db = getDb();
+      const stats = db
+        .prepare(
+          `SELECT
+             COUNT(*) AS totalItems,
+             SUM(CASE WHEN quantity > 0 THEN 1 ELSE 0 END) AS inStockCount,
+             SUM(CASE WHEN quantity <= min_quantity THEN 1 ELSE 0 END) AS lowStockCount
+           FROM inventory_items
+           WHERE household_id = ?`,
+        )
+        .get(auth.household.id) as {
+        totalItems: number;
+        inStockCount: number | null;
+        lowStockCount: number | null;
+      };
+
+      sendJson(res, 200, {
+        authenticated: true,
+        user: {
+          id: auth.user.id,
+          email: auth.user.email,
+          name: auth.user.name,
+          avatarUrl: auth.user.avatar_url,
+          createdAt: auth.user.created_at,
+        },
+        household: {
+          id: auth.household.id,
+          name: auth.household.name,
+          role: auth.household.role,
+        },
+        entitlement: auth.entitlement,
+        stats: {
+          totalItems: Number(stats.totalItems ?? 0),
+          inStockCount: Number(stats.inStockCount ?? 0),
+          lowStockCount: Number(stats.lowStockCount ?? 0),
+        },
+        ...flags,
+      });
+      return true;
+    }
+
+    // ---- Account, Household Sharing & MCP API Token routes ----
+
+    if (method === "PATCH" && pathname === "/api/household") {
+      const auth = requireAuth(req, res);
+      if (!auth) return true;
+      const body = await readJsonBody(req);
+      const name = clampString(body.name, 60);
+      if (!name) {
+        sendJson(res, 400, { error: "household_name_required" });
+        return true;
+      }
+      getDb()
+        .prepare("UPDATE households SET name = ? WHERE id = ?")
+        .run(name, auth.household.id);
+      sendJson(res, 200, { ok: true, household: { ...auth.household, name } });
+      return true;
+    }
+
+    if (method === "GET" && pathname === "/api/household/members") {
+      const auth = requireAuth(req, res);
+      if (!auth) return true;
+      const data = listHouseholdMembers(
+        auth.household.id,
+        getRequestOrigin(req),
+      );
+      sendJson(res, 200, data);
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/api/household/invite") {
+      const auth = requireAuth(req, res);
+      if (!auth) return true;
+      const invite = createHouseholdInvite(auth, getRequestOrigin(req));
+      sendJson(res, 200, { invite });
+      return true;
+    }
+
+    if (method === "DELETE" && pathname === "/api/household/invite") {
+      const auth = requireAuth(req, res);
+      if (!auth) return true;
+      revokeHouseholdInvites(auth.household.id);
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/api/household/join") {
+      const auth = requireAuth(req, res);
+      if (!auth) return true;
+      const body = await readJsonBody(req);
+      const code = clampString(body.code, 64);
+      if (!code) {
+        sendJson(res, 400, { error: "invite_code_required" });
+        return true;
+      }
+      const mergeItems = body.mergeItems !== false;
+      const result = joinHouseholdByInvite(auth, code, mergeItems);
+      sendJson(res, 200, { ok: true, ...result });
+      return true;
+    }
+
+    if (method === "DELETE" && pathname.startsWith("/api/household/members/")) {
+      const auth = requireAuth(req, res);
+      if (!auth) return true;
+      const targetUserId = decodeURIComponent(
+        pathname.slice("/api/household/members/".length),
+      ).trim();
+      if (!targetUserId) {
+        sendJson(res, 400, { error: "missing_user_id" });
+        return true;
+      }
+      removeOrLeaveHousehold(auth, targetUserId);
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+
+    // Personal MCP API Tokens & Connected OAuth AI Apps
+    if (method === "GET" && pathname === "/api/tokens") {
+      const auth = requireAuth(req, res);
+      if (!auth) return true;
+      sendJson(res, 200, {
+        tokens: listUserApiTokens(auth.user.id),
+        connectedApps: listConnectedOAuthApps(auth.user.id),
+        mcpUrl: `${getRequestOrigin(req)}/mcp`,
+      });
+      return true;
+    }
+
+    if (method === "DELETE" && pathname.startsWith("/api/mcp/connections/")) {
+      const auth = requireAuth(req, res);
+      if (!auth) return true;
+      const clientId = decodeURIComponent(
+        pathname.slice("/api/mcp/connections/".length),
+      ).trim();
+      if (!clientId) {
+        sendJson(res, 400, { error: "missing_client_id" });
+        return true;
+      }
+      revokeConnectedOAuthApp(auth.user.id, clientId);
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/api/tokens") {
+      const auth = requireAuth(req, res);
+      if (!auth) return true;
+      const body = await readJsonBody(req);
+      const name = clampString(body.name, 50) ?? "AI Assistant";
+      const created = createUserApiToken(auth, name);
+      sendJson(res, 201, created);
+      return true;
+    }
+
+    if (method === "DELETE" && pathname.startsWith("/api/tokens/")) {
+      const auth = requireAuth(req, res);
+      if (!auth) return true;
+      const tokenId = decodeURIComponent(
+        pathname.slice("/api/tokens/".length),
+      ).trim();
+      if (!tokenId) {
+        sendJson(res, 400, { error: "missing_token_id" });
+        return true;
+      }
+      revokeUserApiToken(auth.user.id, tokenId);
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+
+    if (method === "GET" && pathname === "/api/account/export") {
+      const auth = requireAuth(req, res);
+      if (!auth) return true;
+      const items = listHouseholdInventory(auth.household.id);
+      const payload = {
+        exportedAt: new Date().toISOString(),
+        user: {
+          email: auth.user.email,
+          name: auth.user.name,
+          createdAt: auth.user.created_at,
+        },
+        household: {
+          name: auth.household.name,
+        },
+        items,
+      };
+      sendJson(res, 200, payload, {
+        "Content-Disposition": 'attachment; filename="altikne-export.json"',
+      });
+      return true;
+    }
+
+    if (method === "DELETE" && pathname === "/api/account") {
+      const auth = requireAuth(req, res);
+      if (!auth) return true;
+      const db = getDb();
+      db.prepare("DELETE FROM users WHERE id = ?").run(auth.user.id);
+      clearSessionCookie(req, res);
+      logEvent("info", "account_deleted", { userId: auth.user.id });
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/api/billing/checkout") {
+      if (!isBillingEnabled()) {
+        sendJson(res, 404, { error: "billing_disabled" });
+        return true;
+      }
+      const auth = requireAuth(req, res);
+      if (!auth) return true;
+      const rl = checkRateLimit(`checkout:${auth.user.id}`, 10, 10 * 60_000);
+      if (!rl.allowed) {
+        sendJson(
+          res,
+          429,
+          { error: "rate_limited" },
+          { "Retry-After": String(rl.retryAfterSec) },
+        );
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const plan = body.plan === "yearly" ? "yearly" : "monthly";
+      const checkoutUrl = await createCheckoutUrl(auth, req, plan);
+      sendJson(res, 200, { url: checkoutUrl });
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/api/billing/portal") {
+      if (!isBillingEnabled()) {
+        sendJson(res, 404, { error: "billing_disabled" });
+        return true;
+      }
+      const auth = requireAuth(req, res);
+      if (!auth) return true;
+      const portalUrl = await getCustomerPortalUrl(auth);
+      sendJson(res, 200, { url: portalUrl });
+      return true;
+    }
+
+    // ---- Entitlement-protected Pantry & Catalog routes ----
+
+    if (method === "GET" && pathname.startsWith("/api/products/")) {
+      const auth = requireActiveEntitlement(req, res);
+      if (!auth) return true;
+
       const rawBarcode = decodeURIComponent(
         pathname.slice("/api/products/".length),
-      ).trim();
+      )
+        .trim()
+        .slice(0, 64);
       if (!rawBarcode) {
         sendJson(res, 400, { error: "missing_barcode" });
         return true;
       }
-      const db = getDb();
-      const gtin14 = toGtin14Key(rawBarcode);
-      const row = db
-        .prepare(
-          `SELECT
-             p.gtin14, p.barcode, p.name, p.manufacturer, p.quantity, p.unit,
-             p.source, c.name_he AS source_name_he, p.updated_at
-           FROM products p
-           LEFT JOIN chains c ON c.slug = p.source
-           WHERE p.gtin14 = ? OR p.barcode = ?
-           LIMIT 1`,
-        )
-        .get(gtin14, rawBarcode) as ProductRow | undefined;
-
-      if (!row) {
+      const product = lookupProductForHousehold(auth.household.id, rawBarcode);
+      if (!product) {
         sendJson(res, 404, { error: "not_found", barcode: rawBarcode });
         return true;
       }
-      const inventory = getInventoryJoined(row.gtin14) ?? null;
-      sendJson(res, 200, { ...row, inventory });
+      const inventory =
+        getInventoryJoined(auth.household.id, product.gtin14) ?? null;
+      sendJson(res, 200, { ...product, inventory });
       return true;
     }
 
-    if (req.method === "POST" && pathname === "/api/products") {
+    if (method === "POST" && pathname === "/api/products") {
+      const auth = requireActiveEntitlement(req, res);
+      if (!auth) return true;
+
       const body = await readJsonBody(req);
-      const barcode = String(body.barcode ?? "").trim();
-      const name = String(body.name ?? "").trim();
+      const barcode = clampString(body.barcode, 64);
+      const name = clampString(body.name, 160);
       if (!barcode || !name) {
         sendJson(res, 400, { error: "barcode_and_name_required" });
         return true;
       }
       const gtin14 = toGtin14Key(barcode);
-      const manufacturer = body.manufacturer
-        ? String(body.manufacturer).trim() || null
-        : null;
-      const quantity = body.quantity
-        ? String(body.quantity).trim() || null
-        : null;
-      const unit = body.unit ? String(body.unit).trim() || null : null;
-      const source = body.source ? String(body.source).trim() : "user";
+      const manufacturer = clampString(body.manufacturer, 120);
+      const quantity = clampString(body.quantity, 40);
+      const unit = clampString(body.unit, 40);
+      const source = clampString(body.source, 40) ?? "user";
       const now = new Date().toISOString();
-
       const db = getDb();
-      db.prepare(
-        `INSERT INTO products (gtin14, barcode, name, manufacturer, quantity, unit, source, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(gtin14) DO UPDATE SET
-           name = excluded.name,
-           manufacturer = COALESCE(excluded.manufacturer, products.manufacturer),
-           quantity = COALESCE(excluded.quantity, products.quantity),
-           unit = COALESCE(excluded.unit, products.unit),
-           source = excluded.source,
-           updated_at = excluded.updated_at`,
-      ).run(gtin14, barcode, name, manufacturer, quantity, unit, source, now);
+
+      if (source === "openfoodfacts") {
+        db.prepare(
+          `INSERT OR IGNORE INTO products (gtin14, barcode, name, manufacturer, quantity, unit, source, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'openfoodfacts', ?)`,
+        ).run(gtin14, barcode, name, manufacturer, quantity, unit, now);
+      } else {
+        db.prepare(
+          `INSERT INTO user_products (household_id, gtin14, barcode, name, manufacturer, quantity, unit, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(household_id, gtin14) DO UPDATE SET
+             name = excluded.name,
+             manufacturer = COALESCE(excluded.manufacturer, user_products.manufacturer),
+             quantity = COALESCE(excluded.quantity, user_products.quantity),
+             unit = COALESCE(excluded.unit, user_products.unit),
+             updated_at = excluded.updated_at`,
+        ).run(
+          auth.household.id,
+          gtin14,
+          barcode,
+          name,
+          manufacturer,
+          quantity,
+          unit,
+          now,
+        );
+      }
 
       const saved: ProductRow = {
         gtin14,
@@ -188,121 +530,175 @@ export async function handleApiRequest(
         manufacturer,
         quantity,
         unit,
-        source,
+        source: source === "openfoodfacts" ? "openfoodfacts" : "user",
         updated_at: now,
       };
       sendJson(res, 200, saved);
       return true;
     }
 
-    if (req.method === "GET" && pathname === "/api/inventory") {
-      const db = getDb();
-      const rows = db
-        .prepare(
-          `SELECT
-             i.gtin14,
-             i.barcode,
-             i.quantity,
-             i.min_quantity,
-             i.location,
-             i.expiry_date,
-             i.notes,
-             i.updated_at,
-             p.name,
-             p.manufacturer,
-             p.quantity AS pack_quantity,
-             p.unit AS pack_unit,
-             p.source,
-             c.name_he AS source_name_he
-           FROM inventory_items i
-           LEFT JOIN products p ON p.gtin14 = i.gtin14
-           LEFT JOIN chains c ON c.slug = p.source
-           ORDER BY i.updated_at DESC`,
-        )
-        .all() as InventoryJoinedRow[];
-      sendJson(res, 200, { items: rows });
+    if (method === "GET" && pathname === "/api/inventory") {
+      const auth = requireActiveEntitlement(req, res);
+      if (!auth) return true;
+      sendJson(res, 200, { items: listHouseholdInventory(auth.household.id) });
       return true;
     }
 
-    if (req.method === "POST" && pathname === "/api/inventory/adjust") {
+    // Supermarket receipt photo -> parsed grocery items (Gemini Vision)
+    if (method === "POST" && pathname === "/api/receipts/parse") {
+      const auth = requireActiveEntitlement(req, res);
+      if (!auth) return true;
+
+      const rl = checkRateLimit(
+        `receipt:${auth.user.id}`,
+        15,
+        60 * 60_000,
+      );
+      if (!rl.allowed) {
+        sendJson(
+          res,
+          429,
+          { error: "rate_limited" },
+          { "Retry-After": String(rl.retryAfterSec) },
+        );
+        return true;
+      }
+
+      const body = await readJsonBody(req, 4 * 1024 * 1024);
+      const imageBase64 =
+        typeof body.imageBase64 === "string" ? body.imageBase64 : "";
+      const mimeType =
+        typeof body.mimeType === "string" ? body.mimeType : "image/jpeg";
+      const parsed = await parseReceiptImage(auth.household.id, {
+        imageBase64,
+        mimeType,
+      });
+      sendJson(res, 200, parsed);
+      return true;
+    }
+
+    // Batch import confirmed receipt items into household inventory
+    if (method === "POST" && pathname === "/api/inventory/batch") {
+      const auth = requireActiveEntitlement(req, res);
+      if (!auth) return true;
+
+      const body = await readJsonBody(req, 128 * 1024);
+      const rawItems = Array.isArray(body.items) ? body.items : [];
+      if (rawItems.length === 0) {
+        sendJson(res, 400, { error: "items_required" });
+        return true;
+      }
+      const db = getDb();
+      let saved;
+      db.exec("BEGIN;");
+      try {
+        saved = applyReceiptBatchImport(
+          auth.household.id,
+          auth.user.id,
+          rawItems as Array<{
+            name: string;
+            barcode?: string | null;
+            quantity?: number;
+            unit?: string | null;
+            location?: string | null;
+          }>,
+        );
+        db.exec("COMMIT;");
+      } catch (err) {
+        db.exec("ROLLBACK;");
+        throw err;
+      }
+      sendJson(res, 200, { importedCount: saved.length, items: saved });
+      return true;
+    }
+
+    // Non-barcode item quick-add (produce, eggs, herbs, etc.)
+    if (method === "POST" && pathname === "/api/inventory/manual") {
+      const auth = requireActiveEntitlement(req, res);
+      if (!auth) return true;
+
       const body = await readJsonBody(req);
-      const barcode = String(body.barcode ?? "").trim();
+      const name = clampString(body.name, 160);
+      if (!name) {
+        sendJson(res, 400, { error: "name_required" });
+        return true;
+      }
+      const quantity =
+        body.quantity !== undefined && Number.isFinite(Number(body.quantity))
+          ? Math.min(999, Math.max(0, Number(body.quantity)))
+          : 1;
+      const item = addManualPantryItem(auth.household.id, auth.user.id, {
+        name,
+        quantity,
+        unit: clampString(body.unit, 32),
+        location: clampString(body.location, 40) ?? "auto",
+        minQuantity:
+          body.minQuantity !== undefined &&
+          Number.isFinite(Number(body.minQuantity))
+            ? Number(body.minQuantity)
+            : undefined,
+        expiryDate:
+          body.expiryDate !== undefined
+            ? clampString(body.expiryDate, 20)
+            : undefined,
+        notes:
+          body.notes !== undefined ? clampString(body.notes, 300) : undefined,
+        engine: "manual-item",
+      });
+      sendJson(res, 200, { item });
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/api/inventory/adjust") {
+      const auth = requireActiveEntitlement(req, res);
+      if (!auth) return true;
+
+      const body = await readJsonBody(req);
+      const barcode = clampString(body.barcode, 64);
       const delta = Number(body.delta ?? 1);
-      if (!barcode || !Number.isFinite(delta)) {
+      if (!barcode || !Number.isFinite(delta) || Math.abs(delta) > 1000) {
         sendJson(res, 400, { error: "valid_barcode_and_delta_required" });
         return true;
       }
 
-      const gtin14 = toGtin14Key(barcode);
-      const now = new Date().toISOString();
-      const db = getDb();
-
-      const existing = db
-        .prepare("SELECT quantity, min_quantity, location, expiry_date, notes FROM inventory_items WHERE gtin14 = ?")
-        .get(gtin14) as
-        | {
-            quantity: number;
-            min_quantity: number;
-            location: string;
-            expiry_date: string | null;
-            notes: string | null;
-          }
-        | undefined;
-
-      const nextQty = Math.max(0, Number(((existing?.quantity ?? 0) + delta).toFixed(2)));
-      const location =
-        typeof body.location === "string" && body.location.trim()
-          ? body.location.trim()
-          : existing?.location ?? "מזווה";
-      const minQuantity =
-        body.minQuantity !== undefined && Number.isFinite(Number(body.minQuantity))
-          ? Math.max(0, Number(body.minQuantity))
-          : existing?.min_quantity ?? 1;
-      const expiryDate =
-        body.expiryDate !== undefined
-          ? String(body.expiryDate || "").trim() || null
-          : existing?.expiry_date ?? null;
-      const notes =
-        body.notes !== undefined
-          ? String(body.notes || "").trim() || null
-          : existing?.notes ?? null;
-
-      db.prepare(
-        `INSERT INTO inventory_items (gtin14, barcode, quantity, min_quantity, location, expiry_date, notes, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(gtin14) DO UPDATE SET
-           quantity = excluded.quantity,
-           min_quantity = excluded.min_quantity,
-           location = excluded.location,
-           expiry_date = excluded.expiry_date,
-           notes = excluded.notes,
-           updated_at = excluded.updated_at`,
-      ).run(gtin14, barcode, nextQty, minQuantity, location, expiryDate, notes, now);
-
-      db.prepare(
-        `INSERT INTO scan_events (gtin14, barcode, delta, engine, ms, ts)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      ).run(
-        gtin14,
+      const item = adjustHouseholdInventory(auth.household.id, auth.user.id, {
         barcode,
         delta,
-        body.engine ? String(body.engine) : null,
-        body.ms !== undefined ? Number(body.ms) : null,
-        now,
-      );
+        location: clampString(body.location, 40) ?? undefined,
+        minQuantity:
+          body.minQuantity !== undefined &&
+          Number.isFinite(Number(body.minQuantity))
+            ? Number(body.minQuantity)
+            : undefined,
+        expiryDate:
+          body.expiryDate !== undefined
+            ? clampString(body.expiryDate, 20)
+            : undefined,
+        notes:
+          body.notes !== undefined ? clampString(body.notes, 300) : undefined,
+        engine: clampString(body.engine, 32),
+        ms:
+          body.ms !== undefined && Number.isFinite(Number(body.ms))
+            ? Math.round(Number(body.ms))
+            : null,
+      });
 
-      const item = getInventoryJoined(gtin14);
       sendJson(res, 200, { item });
       return true;
     }
 
     if (
-      (req.method === "PATCH" || req.method === "DELETE") &&
+      (method === "PATCH" || method === "DELETE") &&
       pathname.startsWith("/api/inventory/")
     ) {
+      const auth = requireActiveEntitlement(req, res);
+      if (!auth) return true;
+
       const rawBarcode = decodeURIComponent(
         pathname.slice("/api/inventory/".length),
-      ).trim();
+      )
+        .trim()
+        .slice(0, 64);
       if (!rawBarcode) {
         sendJson(res, 400, { error: "missing_barcode" });
         return true;
@@ -310,19 +706,23 @@ export async function handleApiRequest(
       const gtin14 = toGtin14Key(rawBarcode);
       const db = getDb();
 
-      if (req.method === "DELETE") {
-        db.prepare("DELETE FROM inventory_items WHERE gtin14 = ? OR barcode = ?").run(
-          gtin14,
-          rawBarcode,
-        );
+      if (method === "DELETE") {
+        db.prepare(
+          `DELETE FROM inventory_items
+           WHERE household_id = ? AND (gtin14 = ? OR barcode = ?)`,
+        ).run(auth.household.id, gtin14, rawBarcode);
         sendJson(res, 200, { ok: true });
         return true;
       }
 
       const body = await readJsonBody(req);
       const existing = db
-        .prepare("SELECT * FROM inventory_items WHERE gtin14 = ? OR barcode = ? LIMIT 1")
-        .get(gtin14, rawBarcode) as
+        .prepare(
+          `SELECT * FROM inventory_items
+           WHERE household_id = ? AND (gtin14 = ? OR barcode = ?)
+           LIMIT 1`,
+        )
+        .get(auth.household.id, gtin14, rawBarcode) as
         | {
             gtin14: string;
             barcode: string;
@@ -341,115 +741,95 @@ export async function handleApiRequest(
 
       const quantity =
         body.quantity !== undefined && Number.isFinite(Number(body.quantity))
-          ? Math.max(0, Number(body.quantity))
+          ? Math.min(9999, Math.max(0, Number(body.quantity)))
           : existing.quantity;
       const minQuantity =
-        body.min_quantity !== undefined && Number.isFinite(Number(body.min_quantity))
-          ? Math.max(0, Number(body.min_quantity))
+        body.min_quantity !== undefined &&
+        Number.isFinite(Number(body.min_quantity))
+          ? Math.min(999, Math.max(0, Number(body.min_quantity)))
           : existing.min_quantity;
-      const location =
-        typeof body.location === "string" && body.location.trim()
-          ? body.location.trim()
-          : existing.location;
+      const location = clampString(body.location, 40) ?? existing.location;
       const expiryDate =
         body.expiry_date !== undefined
-          ? String(body.expiry_date || "").trim() || null
+          ? clampString(body.expiry_date, 20)
           : existing.expiry_date;
       const notes =
         body.notes !== undefined
-          ? String(body.notes || "").trim() || null
+          ? clampString(body.notes, 300)
           : existing.notes;
       const now = new Date().toISOString();
 
       db.prepare(
         `UPDATE inventory_items
          SET quantity = ?, min_quantity = ?, location = ?, expiry_date = ?, notes = ?, updated_at = ?
-         WHERE gtin14 = ?`,
-      ).run(quantity, minQuantity, location, expiryDate, notes, now, existing.gtin14);
+         WHERE household_id = ? AND gtin14 = ?`,
+      ).run(
+        quantity,
+        minQuantity,
+        location,
+        expiryDate,
+        notes,
+        now,
+        auth.household.id,
+        existing.gtin14,
+      );
 
-      const item = getInventoryJoined(existing.gtin14);
+      const item = getInventoryJoined(auth.household.id, existing.gtin14);
       sendJson(res, 200, { item });
       return true;
     }
 
-    if (req.method === "GET" && pathname === "/api/shopping-list") {
-      const db = getDb();
-      const rows = db
-        .prepare(
-          `SELECT
-             i.gtin14,
-             i.barcode,
-             i.quantity,
-             i.min_quantity,
-             i.location,
-             i.expiry_date,
-             i.notes,
-             i.updated_at,
-             p.name,
-             p.manufacturer,
-             p.quantity AS pack_quantity,
-             p.unit AS pack_unit,
-             p.source,
-             c.name_he AS source_name_he
-           FROM inventory_items i
-           LEFT JOIN products p ON p.gtin14 = i.gtin14
-           LEFT JOIN chains c ON c.slug = p.source
-           WHERE i.quantity <= i.min_quantity
-           ORDER BY (i.quantity = 0) DESC, i.updated_at DESC`,
-        )
-        .all() as InventoryJoinedRow[];
-      sendJson(res, 200, { items: rows });
+    if (method === "GET" && pathname === "/api/shopping-list") {
+      const auth = requireActiveEntitlement(req, res);
+      if (!auth) return true;
+      sendJson(res, 200, { items: listShoppingItems(auth.household.id) });
       return true;
     }
 
-    if (req.method === "POST" && pathname === "/api/scan-log") {
+    if (method === "POST" && pathname === "/api/scan-log") {
+      const auth = requireActiveEntitlement(req, res);
+      if (!auth) return true;
       const body = await readJsonBody(req);
-      const entry = {
-        ts: new Date().toISOString(),
-        barcode: String(body.barcode ?? ""),
-        engine: String(body.engine ?? ""),
-        format: String(body.format ?? ""),
-        ms: Number(body.ms ?? 0),
-        validEan13: Boolean(body.validEan13),
-        productName: body.productName ? String(body.productName) : null,
-        productSource: body.productSource ? String(body.productSource) : null,
-      };
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-      fs.appendFileSync(SCAN_LOG_PATH, `${JSON.stringify(entry)}\n`, "utf8");
-      const label = entry.productName
-        ? `${entry.productName} (${entry.productSource ?? "local"})`
-        : "NOT FOUND";
-      console.log(
-        `[SCAN] ${entry.barcode} | ${entry.engine} | ${entry.ms}ms | ${label}`,
-      );
+      logEvent("info", "barcode_scanned", {
+        householdId: auth.household.id,
+        barcode: clampString(body.barcode, 64),
+        engine: clampString(body.engine, 32),
+        ms: Number.isFinite(Number(body.ms)) ? Math.round(Number(body.ms)) : 0,
+        found: Boolean(body.productName),
+      });
       sendJson(res, 200, { ok: true });
       return true;
     }
 
-    if (req.method === "GET" && pathname === "/api/scan-log") {
-      if (!fs.existsSync(SCAN_LOG_PATH)) {
-        sendJson(res, 200, { scans: [] });
-        return true;
-      }
-      const lines = fs
-        .readFileSync(SCAN_LOG_PATH, "utf8")
-        .trim()
-        .split("\n")
-        .filter(Boolean)
-        .slice(-50)
-        .reverse()
-        .map((line) => JSON.parse(line));
-      sendJson(res, 200, { scans: lines });
+    if (method === "GET" && pathname === "/api/scan-log") {
+      const auth = requireActiveEntitlement(req, res);
+      if (!auth) return true;
+      const rows = getDb()
+        .prepare(
+          `SELECT barcode, delta, engine, ms, ts
+           FROM scan_events
+           WHERE household_id = ?
+           ORDER BY ts DESC
+           LIMIT 50`,
+        )
+        .all(auth.household.id);
+      sendJson(res, 200, { scans: rows });
       return true;
     }
 
     sendJson(res, 404, { error: "unknown_endpoint" });
     return true;
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error("[API ERROR]", pathname, message);
-    sendJson(res, 500, { error: "internal_error", message });
+    if (err instanceof HttpError) {
+      sendJson(res, err.status, { error: err.code });
+      return true;
+    }
+    logEvent("error", "api_unhandled_error", {
+      method,
+      pathname,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    sendJson(res, 500, { error: "internal_error" });
     return true;
   }
 }
-

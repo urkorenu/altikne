@@ -3,7 +3,8 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { handleApiRequest } from "./apiHandler.ts";
-import { DB_PATH, getDb } from "./db.ts";
+import { closeDb, getDb, getDbPath } from "./db.ts";
+import { applySecurityHeaders, logEvent } from "./security.ts";
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
@@ -20,23 +21,23 @@ function triggerCatalogIngest(reason: string) {
     return;
   }
   if (!fs.existsSync(INGEST_PYTHON) || !fs.existsSync(INGEST_SCRIPT)) {
-    console.warn("[INGEST] skipped — Python venv or ingest.py not found");
+    logEvent("warn", "ingest_skipped_missing_python");
     return;
   }
-  console.log(`[INGEST] starting Israeli catalog sync (${reason})...`);
+  logEvent("info", "ingest_started", { reason });
   const child = spawn(
     INGEST_PYTHON,
-    [INGEST_SCRIPT, "--workers", "2", "--db", DB_PATH],
+    [INGEST_SCRIPT, "--workers", "2", "--db", getDbPath()],
     { stdio: "inherit" },
   );
   ingestChild = child;
   child.on("exit", (code) => {
     ingestChild = null;
-    console.log(`[INGEST] finished with exit code ${code}`);
+    logEvent("info", "ingest_finished", { code });
   });
   child.on("error", (err) => {
     ingestChild = null;
-    console.error("[INGEST] failed to start:", err.message);
+    logEvent("error", "ingest_failed", { message: err.message });
   });
 }
 
@@ -53,8 +54,17 @@ const MIME_TYPES: Record<string, string> = {
 };
 
 function serveStatic(req: http.IncomingMessage, res: http.ServerResponse) {
+  applySecurityHeaders(req, res);
   const url = new URL(req.url ?? "/", "http://localhost");
-  const reqPath = decodeURIComponent(url.pathname);
+  let reqPath: string;
+  try {
+    reqPath = decodeURIComponent(url.pathname);
+  } catch {
+    res.statusCode = 400;
+    res.end("Bad request");
+    return;
+  }
+
   const safePath = path.normalize(reqPath).replace(/^(\.\.(\/|\\|$))+/, "");
   let filePath = path.join(DIST_DIR, safePath === "/" ? "index.html" : safePath);
 
@@ -79,7 +89,7 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse) {
   fs.createReadStream(filePath).pipe(res);
 }
 
-// Initialize DB at startup so schema is ready immediately.
+// Initialize DB at startup so schema & migrations are ready immediately.
 const db = getDb();
 const { count } = db.prepare("SELECT COUNT(*) AS count FROM products").get() as {
   count: number;
@@ -87,12 +97,34 @@ const { count } = db.prepare("SELECT COUNT(*) AS count FROM products").get() as 
 
 const server = http.createServer(async (req, res) => {
   // Fast zero-DB liveness endpoint for Fly.io / Render health checks.
-  if (req.method === "GET" && (req.url === "/healthz" || req.url?.startsWith("/healthz?"))) {
+  if (
+    req.method === "GET" &&
+    (req.url === "/healthz" || req.url?.startsWith("/healthz?"))
+  ) {
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
     res.end('{"ok":true}');
     return;
   }
+
+  // Canonical www -> apex redirect when APP_URL is configured (e.g. www.altikne.com -> https://altikne.com)
+  const appUrl = process.env.APP_URL?.trim().replace(/\/+$/, "");
+  const reqHost = (req.headers.host ?? "").split(":")[0].toLowerCase();
+  if (appUrl && reqHost.startsWith("www.")) {
+    try {
+      const canonicalHost = new URL(appUrl).hostname.toLowerCase();
+      if (reqHost === `www.${canonicalHost}`) {
+        res.statusCode = 301;
+        res.setHeader("Location", `${appUrl}${req.url ?? "/"}`);
+        res.end();
+        return;
+      }
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
+
   const handled = await handleApiRequest(req, res);
   if (!handled) {
     serveStatic(req, res);
@@ -100,17 +132,13 @@ const server = http.createServer(async (req, res) => {
 });
 
 function shutdown(signal: string) {
-  console.log(`Received ${signal}, shutting down cleanly...`);
+  logEvent("info", "server_shutdown", { signal });
   if (ingestChild) {
     ingestChild.kill("SIGTERM");
     ingestChild = null;
   }
   server.close(() => {
-    try {
-      db.close();
-    } catch {
-      // already closed
-    }
+    closeDb();
     process.exit(0);
   });
   setTimeout(() => process.exit(0), 3000).unref();
@@ -120,14 +148,21 @@ process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 server.listen(PORT, HOST, () => {
-  console.log(
-    `Pantry server listening on http://${HOST}:${PORT} (DB: ${DB_PATH}, ${count.toLocaleString()} products)`,
-  );
+  logEvent("info", "server_listening", {
+    host: HOST,
+    port: PORT,
+    dbPath: getDbPath(),
+    products: count,
+    env: process.env.NODE_ENV ?? "development",
+  });
   if (process.env.AUTO_INGEST === "1") {
     if (count === 0) {
       triggerCatalogIngest("initial empty DB");
     }
-    // Refresh Israeli supermarket catalog once every 24 hours.
-    setInterval(() => triggerCatalogIngest("daily refresh"), 24 * 60 * 60 * 1000);
+    // Refresh Israeli supermarket catalog once every 24 hours if process stays up.
+    setInterval(
+      () => triggerCatalogIngest("daily refresh"),
+      24 * 60 * 60 * 1000,
+    ).unref();
   }
 });

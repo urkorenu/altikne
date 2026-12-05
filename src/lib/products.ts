@@ -28,9 +28,16 @@ export type InventoryItem = {
 export type CatalogHealth = {
   productCount: number;
   chainCount: number;
-  inventoryCount: number;
   chains: Record<string, string>;
 };
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
 
 export type LookupResult = {
   product: Product | null;
@@ -42,7 +49,7 @@ export const LOCATIONS = ["מזווה", "מקרר", "מקפיא", "אחר"] as c
 
 export async function fetchCatalogHealth(): Promise<CatalogHealth | null> {
   try {
-    const res = await fetch("/api/health");
+    const res = await fetch("/api/health", { credentials: "same-origin" });
     if (!res.ok) {
       return null;
     }
@@ -55,19 +62,20 @@ export async function fetchCatalogHealth(): Promise<CatalogHealth | null> {
 async function lookupLocalCatalog(
   barcode: string,
 ): Promise<{ product: Product; inventory: InventoryItem | null } | null> {
-  try {
-    const res = await fetch(`/api/products/${encodeURIComponent(barcode)}`);
-    if (!res.ok) {
-      return null;
-    }
-    const data = (await res.json()) as Product & {
-      inventory?: InventoryItem | null;
-    };
-    const { inventory = null, ...product } = data;
-    return { product, inventory };
-  } catch {
+  const res = await fetch(`/api/products/${encodeURIComponent(barcode)}`, {
+    credentials: "same-origin",
+  });
+  if (res.status === 401 || res.status === 402) {
+    throw new ApiError(res.status, `Access required (${res.status})`);
+  }
+  if (!res.ok) {
     return null;
   }
+  const data = (await res.json()) as Product & {
+    inventory?: InventoryItem | null;
+  };
+  const { inventory = null, ...product } = data;
+  return { product, inventory };
 }
 
 async function lookupOpenFoodFacts(barcode: string): Promise<Product | null> {
@@ -146,28 +154,29 @@ export async function lookupProduct(barcode: string): Promise<LookupResult> {
 export async function saveProduct(product: Product): Promise<Product> {
   const res = await fetch("/api/products", {
     method: "POST",
+    credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(product),
   });
   if (!res.ok) {
-    throw new Error(`Failed to save product (${res.status})`);
+    throw new ApiError(res.status, `Failed to save product (${res.status})`);
   }
   return (await res.json()) as Product;
 }
 
 export async function fetchInventory(): Promise<InventoryItem[]> {
-  const res = await fetch("/api/inventory");
+  const res = await fetch("/api/inventory", { credentials: "same-origin" });
   if (!res.ok) {
-    throw new Error(`Failed to fetch inventory (${res.status})`);
+    throw new ApiError(res.status, `Failed to fetch inventory (${res.status})`);
   }
   const data = (await res.json()) as { items: InventoryItem[] };
   return data.items;
 }
 
 export async function fetchShoppingList(): Promise<InventoryItem[]> {
-  const res = await fetch("/api/shopping-list");
+  const res = await fetch("/api/shopping-list", { credentials: "same-origin" });
   if (!res.ok) {
-    throw new Error(`Failed to fetch shopping list (${res.status})`);
+    throw new ApiError(res.status, `Failed to fetch shopping list (${res.status})`);
   }
   const data = (await res.json()) as { items: InventoryItem[] };
   return data.items;
@@ -184,11 +193,32 @@ export async function adjustInventory(params: {
 }): Promise<InventoryItem> {
   const res = await fetch("/api/inventory/adjust", {
     method: "POST",
+    credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
   });
   if (!res.ok) {
-    throw new Error(`Failed to adjust inventory (${res.status})`);
+    throw new ApiError(res.status, `Failed to adjust inventory (${res.status})`);
+  }
+  const data = (await res.json()) as { item: InventoryItem };
+  return data.item;
+}
+
+export async function addManualItem(params: {
+  name: string;
+  quantity?: number;
+  location?: string;
+  minQuantity?: number;
+  expiryDate?: string | null;
+}): Promise<InventoryItem> {
+  const res = await fetch("/api/inventory/manual", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok) {
+    throw new ApiError(res.status, `Failed to add item (${res.status})`);
   }
   const data = (await res.json()) as { item: InventoryItem };
   return data.item;
@@ -206,11 +236,12 @@ export async function updateInventoryItem(
 ): Promise<InventoryItem> {
   const res = await fetch(`/api/inventory/${encodeURIComponent(barcode)}`, {
     method: "PATCH",
+    credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
   });
   if (!res.ok) {
-    throw new Error(`Failed to update item (${res.status})`);
+    throw new ApiError(res.status, `Failed to update item (${res.status})`);
   }
   const data = (await res.json()) as { item: InventoryItem };
   return data.item;
@@ -219,9 +250,10 @@ export async function updateInventoryItem(
 export async function deleteInventoryItem(barcode: string): Promise<void> {
   const res = await fetch(`/api/inventory/${encodeURIComponent(barcode)}`, {
     method: "DELETE",
+    credentials: "same-origin",
   });
   if (!res.ok) {
-    throw new Error(`Failed to delete item (${res.status})`);
+    throw new ApiError(res.status, `Failed to delete item (${res.status})`);
   }
 }
 
@@ -237,6 +269,7 @@ export async function logScanToServer(payload: {
   try {
     await fetch("/api/scan-log", {
       method: "POST",
+      credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });

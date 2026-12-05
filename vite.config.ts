@@ -12,11 +12,16 @@ export default defineConfig({
     catalogPlugin(),
     VitePWA({
       registerType: "autoUpdate",
-      includeAssets: ["icon.svg"],
+      includeAssets: [
+        "icon.svg",
+        "icon-180.png",
+        "icon-192.png",
+        "icon-512.png",
+      ],
       manifest: {
-        name: "מזווה חכם — סורק מלאי ביתי",
-        short_name: "מזווה",
-        description: "סריקת ברקוד וניהול מלאי מזווה ביתי עם קטלוג מוצרים ישראלי",
+        name: "אל תקנה — ניהול מלאי מזווה ביתי",
+        short_name: "אל תקנה",
+        description: "סריקת ברקוד וניהול מלאי מזווה ביתי עם קטלוג מוצרים ישראלי — שלא תקנו כפול",
         lang: "he",
         dir: "rtl",
         start_url: "/",
@@ -25,18 +30,37 @@ export default defineConfig({
         theme_color: "#F6F4EF",
         icons: [
           {
+            src: "/icon-192.png",
+            sizes: "192x192",
+            type: "image/png",
+            purpose: "any maskable",
+          },
+          {
+            src: "/icon-512.png",
+            sizes: "512x512",
+            type: "image/png",
+            purpose: "any maskable",
+          },
+          {
             src: "/icon.svg",
             sizes: "any",
             type: "image/svg+xml",
-            purpose: "any maskable",
+            purpose: "any",
           },
         ],
       },
       workbox: {
-        navigateFallbackDenylist: [/^\/api\//],
+        navigateFallbackDenylist: [
+          /^\/api\//,
+          /^\/auth\//,
+          /^\/oauth\//,
+          /^\/\.well-known\//,
+          /^\/mcp(\/|$)/,
+          /^\/healthz$/,
+        ],
         runtimeCaching: [
           {
-            urlPattern: /^\/api\//,
+            urlPattern: /^\/(api|auth|oauth|mcp|\.well-known)\b/,
             handler: "NetworkOnly",
           },
         ],

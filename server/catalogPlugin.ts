@@ -6,9 +6,13 @@ export function catalogPlugin(): Plugin {
     name: "pantry-catalog-api",
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
-        const handled = await handleApiRequest(req, res);
-        if (!handled) {
-          next();
+        try {
+          const handled = await handleApiRequest(req, res);
+          if (!handled) {
+            next();
+          }
+        } catch (err) {
+          next(err);
         }
       });
     },
