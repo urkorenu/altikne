@@ -11,3 +11,6 @@ __pycache__/
 
 .vercel
 .neon
+*.db
+*.db-shm
+*.db-wal
