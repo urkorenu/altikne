@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { getDb, toGtin14Key } from "./db.ts";
+import { getDb, toGtin14Key, type Db } from "./db.ts";
 
 export type ProductRow = {
   gtin14: string;
@@ -133,21 +133,21 @@ export function inferLocationFromName(
   return "מזווה";
 }
 
-export function lookupProductForHousehold(
+export async function lookupProductForHousehold(
   householdId: string,
   rawBarcode: string,
-): ProductRow | undefined {
-  const db = getDb();
+  db: Db = getDb(),
+): Promise<ProductRow | undefined> {
   const gtin14 = toGtin14Key(rawBarcode);
 
-  const userProd = db
+  const userProd = (await db
     .prepare(
       `SELECT gtin14, barcode, name, manufacturer, quantity, unit, updated_at
        FROM user_products
        WHERE household_id = ? AND (gtin14 = ? OR barcode = ?)
        LIMIT 1`,
     )
-    .get(householdId, gtin14, rawBarcode) as
+    .get(householdId, gtin14, rawBarcode)) as
     | Omit<ProductRow, "source">
     | undefined;
 
@@ -155,7 +155,7 @@ export function lookupProductForHousehold(
     return { ...userProd, source: "user", source_name_he: null };
   }
 
-  return db
+  return (await db
     .prepare(
       `SELECT
          p.gtin14, p.barcode, p.name, p.manufacturer, p.quantity, p.unit,
@@ -165,15 +165,15 @@ export function lookupProductForHousehold(
        WHERE p.gtin14 = ? OR p.barcode = ?
        LIMIT 1`,
     )
-    .get(gtin14, rawBarcode) as ProductRow | undefined;
+    .get(gtin14, rawBarcode)) as ProductRow | undefined;
 }
 
-export function getInventoryJoined(
+export async function getInventoryJoined(
   householdId: string,
   gtin14: string,
-): InventoryJoinedRow | undefined {
-  const db = getDb();
-  return db
+  db: Db = getDb(),
+): Promise<InventoryJoinedRow | undefined> {
+  return (await db
     .prepare(
       `SELECT
          i.gtin14,
@@ -198,14 +198,14 @@ export function getInventoryJoined(
        WHERE i.household_id = ? AND i.gtin14 = ?
        LIMIT 1`,
     )
-    .get(householdId, gtin14) as InventoryJoinedRow | undefined;
+    .get(householdId, gtin14)) as InventoryJoinedRow | undefined;
 }
 
-export function listHouseholdInventory(
+export async function listHouseholdInventory(
   householdId: string,
-): InventoryJoinedRow[] {
-  const db = getDb();
-  return db
+  db: Db = getDb(),
+): Promise<InventoryJoinedRow[]> {
+  return (await db
     .prepare(
       `SELECT
          i.gtin14,
@@ -230,21 +230,21 @@ export function listHouseholdInventory(
        WHERE i.household_id = ?
        ORDER BY i.updated_at DESC`,
     )
-    .all(householdId) as InventoryJoinedRow[];
+    .all(householdId)) as InventoryJoinedRow[];
 }
 
-export function listShoppingItems(householdId: string): InventoryJoinedRow[] {
-  return listHouseholdInventory(householdId)
+export async function listShoppingItems(householdId: string): Promise<InventoryJoinedRow[]> {
+  return (await listHouseholdInventory(householdId))
     .filter((i) => i.quantity <= i.min_quantity)
     .sort((a, b) => Number(a.quantity > 0) - Number(b.quantity > 0));
 }
 
-export function searchHouseholdInventory(
+export async function searchHouseholdInventory(
   householdId: string,
   query: string,
-): InventoryJoinedRow[] {
+): Promise<InventoryJoinedRow[]> {
   const q = query.trim().toLowerCase();
-  const items = listHouseholdInventory(householdId);
+  const items = await listHouseholdInventory(householdId);
   if (!q) {
     return items;
   }
@@ -257,13 +257,13 @@ export function searchHouseholdInventory(
   });
 }
 
-export function getExpiringItems(
+export async function getExpiringItems(
   householdId: string,
   withinDays = 7,
-): Array<InventoryJoinedRow & { days_until_expiry: number }> {
+): Promise<Array<InventoryJoinedRow & { days_until_expiry: number }>> {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
-  const items = listHouseholdInventory(householdId);
+  const items = await listHouseholdInventory(householdId);
   const out: Array<InventoryJoinedRow & { days_until_expiry: number }> = [];
 
   for (const item of items) {
@@ -283,7 +283,7 @@ export function getExpiringItems(
   return out.sort((a, b) => a.days_until_expiry - b.days_until_expiry);
 }
 
-export function adjustHouseholdInventory(
+export async function adjustHouseholdInventory(
   householdId: string,
   userId: string | null,
   params: {
@@ -296,18 +296,18 @@ export function adjustHouseholdInventory(
     engine?: string | null;
     ms?: number | null;
   },
-): InventoryJoinedRow {
+  db: Db = getDb(),
+): Promise<InventoryJoinedRow> {
   const gtin14 = toGtin14Key(params.barcode);
   const now = new Date().toISOString();
-  const db = getDb();
 
-  const existing = db
+  const existing = (await db
     .prepare(
       `SELECT quantity, min_quantity, location, expiry_date, notes
        FROM inventory_items
        WHERE household_id = ? AND gtin14 = ?`,
     )
-    .get(householdId, gtin14) as
+    .get(householdId, gtin14)) as
     | {
         quantity: number;
         min_quantity: number;
@@ -332,7 +332,7 @@ export function adjustHouseholdInventory(
   } else if (existing?.location) {
     location = existing.location;
   } else {
-    const product = lookupProductForHousehold(householdId, params.barcode);
+    const product = await lookupProductForHousehold(householdId, params.barcode, db);
     location = inferLocationFromName(product?.name);
   }
 
@@ -349,7 +349,7 @@ export function adjustHouseholdInventory(
   const notes =
     params.notes !== undefined ? params.notes : existing?.notes ?? null;
 
-  db.prepare(
+  await db.prepare(
     `INSERT INTO inventory_items (household_id, gtin14, barcode, quantity, min_quantity, location, expiry_date, notes, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(household_id, gtin14) DO UPDATE SET
@@ -371,7 +371,7 @@ export function adjustHouseholdInventory(
     now,
   );
 
-  db.prepare(
+  await db.prepare(
     `INSERT INTO scan_events (household_id, user_id, gtin14, barcode, delta, engine, ms, ts)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
@@ -385,14 +385,14 @@ export function adjustHouseholdInventory(
     now,
   );
 
-  return getInventoryJoined(householdId, gtin14)!;
+  return (await getInventoryJoined(householdId, gtin14, db))!;
 }
 
 /**
  * Add or increment a non-barcode item (e.g., tomatoes, eggs, onions).
  * Reuses an existing manual item with the same normalized name in the household.
  */
-export function addManualPantryItem(
+export async function addManualPantryItem(
   householdId: string,
   userId: string | null,
   params: {
@@ -405,13 +405,13 @@ export function addManualPantryItem(
     notes?: string | null;
     engine?: string | null;
   },
-): InventoryJoinedRow {
-  const db = getDb();
+  db: Db = getDb(),
+): Promise<InventoryJoinedRow> {
   const cleanName = params.name.trim().slice(0, 160);
   const now = new Date().toISOString();
 
   // Check if this household already has an item with the exact same name (case-insensitive)
-  const existingItem = listHouseholdInventory(householdId).find(
+  const existingItem = (await listHouseholdInventory(householdId, db)).find(
     (i) => (i.name || "").trim().toLowerCase() === cleanName.toLowerCase(),
   );
 
@@ -426,7 +426,7 @@ export function addManualPantryItem(
       .slice(0, 12);
     barcode = `manual_${hash}`;
     const gtin14 = toGtin14Key(barcode);
-    db.prepare(
+    await db.prepare(
       `INSERT INTO user_products (household_id, gtin14, barcode, name, manufacturer, quantity, unit, updated_at)
        VALUES (?, ?, ?, ?, NULL, NULL, ?, ?)
        ON CONFLICT(household_id, gtin14) DO UPDATE SET
@@ -446,13 +446,18 @@ export function addManualPantryItem(
       ? params.location
       : existingItem?.location ?? inferLocationFromName(cleanName);
 
-  return adjustHouseholdInventory(householdId, userId, {
-    barcode,
-    delta,
-    location: resolvedLocation,
-    minQuantity: params.minQuantity,
-    expiryDate: params.expiryDate,
-    notes: params.notes,
-    engine: params.engine ?? "manual-item",
-  });
+  return adjustHouseholdInventory(
+    householdId,
+    userId,
+    {
+      barcode,
+      delta,
+      location: resolvedLocation,
+      minQuantity: params.minQuantity,
+      expiryDate: params.expiryDate,
+      notes: params.notes,
+      engine: params.engine ?? "manual-item",
+    },
+    db,
+  );
 }

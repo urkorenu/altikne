@@ -60,11 +60,11 @@ import {
   verifySameOrigin,
 } from "./security.ts";
 
-function requireAuth(
+async function requireAuth(
   req: IncomingMessage,
   res: ServerResponse,
-): AuthContext | null {
-  const auth = getAuthContext(req);
+): Promise<AuthContext | null> {
+  const auth = await getAuthContext(req);
   if (!auth) {
     sendJson(res, 401, { error: "unauthorized" });
     return null;
@@ -72,11 +72,11 @@ function requireAuth(
   return auth;
 }
 
-function requireActiveEntitlement(
+async function requireActiveEntitlement(
   req: IncomingMessage,
   res: ServerResponse,
-): AuthContext | null {
-  const auth = requireAuth(req, res);
+): Promise<AuthContext | null> {
+  const auth = await requireAuth(req, res);
   if (!auth) {
     return null;
   }
@@ -155,15 +155,15 @@ export async function handleApiRequest(
     // Public catalog health (no user data exposed)
     if (method === "GET" && pathname === "/api/health") {
       const db = getDb();
-      const productRow = db
+      const productRow = (await db
         .prepare("SELECT COUNT(*) AS count FROM products")
-        .get() as { count: number };
-      const chainRow = db
+        .get()) as { count: number };
+      const chainRow = (await db
         .prepare("SELECT COUNT(*) AS count FROM chains WHERE product_count > 0")
-        .get() as { count: number };
-      const chains = db
+        .get()) as { count: number };
+      const chains = (await db
         .prepare("SELECT slug, name_he FROM chains")
-        .all() as Array<{ slug: string; name_he: string }>;
+        .all()) as Array<{ slug: string; name_he: string }>;
       const chainMap: Record<string, string> = {};
       for (const c of chains) {
         chainMap[c.slug] = c.name_he;
@@ -188,7 +188,7 @@ export async function handleApiRequest(
       const code = decodeURIComponent(
         pathname.slice("/api/household/invite/".length),
       ).trim();
-      const preview = getInvitePreview(code);
+      const preview = await getInvitePreview(code);
       if (!preview) {
         sendJson(res, 404, { error: "invite_invalid_or_expired" });
         return true;
@@ -199,7 +199,7 @@ export async function handleApiRequest(
 
     // Session & personal profile bootstrap
     if (method === "GET" && pathname === "/api/me") {
-      const auth = getAuthContext(req);
+      const auth = await getAuthContext(req);
       const flags = {
         googleAuthConfigured: isGoogleAuthConfigured(),
         billingEnabled: isBillingEnabled(),
@@ -215,16 +215,16 @@ export async function handleApiRequest(
       }
 
       const db = getDb();
-      const stats = db
+      const stats = (await db
         .prepare(
           `SELECT
-             COUNT(*) AS totalItems,
-             SUM(CASE WHEN quantity > 0 THEN 1 ELSE 0 END) AS inStockCount,
-             SUM(CASE WHEN quantity <= min_quantity THEN 1 ELSE 0 END) AS lowStockCount
+             COUNT(*) AS "totalItems",
+             SUM(CASE WHEN quantity > 0 THEN 1 ELSE 0 END) AS "inStockCount",
+             SUM(CASE WHEN quantity <= min_quantity THEN 1 ELSE 0 END) AS "lowStockCount"
            FROM inventory_items
            WHERE household_id = ?`,
         )
-        .get(auth.household.id) as {
+        .get(auth.household.id)) as {
         totalItems: number;
         inStockCount: number | null;
         lowStockCount: number | null;
@@ -258,7 +258,7 @@ export async function handleApiRequest(
     // ---- Account, Household Sharing & MCP API Token routes ----
 
     if (method === "PATCH" && pathname === "/api/household") {
-      const auth = requireAuth(req, res);
+      const auth = await requireAuth(req, res);
       if (!auth) return true;
       const body = await readJsonBody(req);
       const name = clampString(body.name, 60);
@@ -266,7 +266,7 @@ export async function handleApiRequest(
         sendJson(res, 400, { error: "household_name_required" });
         return true;
       }
-      getDb()
+      await getDb()
         .prepare("UPDATE households SET name = ? WHERE id = ?")
         .run(name, auth.household.id);
       sendJson(res, 200, { ok: true, household: { ...auth.household, name } });
@@ -274,9 +274,9 @@ export async function handleApiRequest(
     }
 
     if (method === "GET" && pathname === "/api/household/members") {
-      const auth = requireAuth(req, res);
+      const auth = await requireAuth(req, res);
       if (!auth) return true;
-      const data = listHouseholdMembers(
+      const data = await listHouseholdMembers(
         auth.household.id,
         getRequestOrigin(req),
       );
@@ -285,23 +285,23 @@ export async function handleApiRequest(
     }
 
     if (method === "POST" && pathname === "/api/household/invite") {
-      const auth = requireAuth(req, res);
+      const auth = await requireAuth(req, res);
       if (!auth) return true;
-      const invite = createHouseholdInvite(auth, getRequestOrigin(req));
+      const invite = await createHouseholdInvite(auth, getRequestOrigin(req));
       sendJson(res, 200, { invite });
       return true;
     }
 
     if (method === "DELETE" && pathname === "/api/household/invite") {
-      const auth = requireAuth(req, res);
+      const auth = await requireAuth(req, res);
       if (!auth) return true;
-      revokeHouseholdInvites(auth.household.id);
+      await revokeHouseholdInvites(auth.household.id);
       sendJson(res, 200, { ok: true });
       return true;
     }
 
     if (method === "POST" && pathname === "/api/household/join") {
-      const auth = requireAuth(req, res);
+      const auth = await requireAuth(req, res);
       if (!auth) return true;
       const body = await readJsonBody(req);
       const code = clampString(body.code, 64);
@@ -310,13 +310,13 @@ export async function handleApiRequest(
         return true;
       }
       const mergeItems = body.mergeItems !== false;
-      const result = joinHouseholdByInvite(auth, code, mergeItems);
+      const result = await joinHouseholdByInvite(auth, code, mergeItems);
       sendJson(res, 200, { ok: true, ...result });
       return true;
     }
 
     if (method === "DELETE" && pathname.startsWith("/api/household/members/")) {
-      const auth = requireAuth(req, res);
+      const auth = await requireAuth(req, res);
       if (!auth) return true;
       const targetUserId = decodeURIComponent(
         pathname.slice("/api/household/members/".length),
@@ -325,25 +325,25 @@ export async function handleApiRequest(
         sendJson(res, 400, { error: "missing_user_id" });
         return true;
       }
-      removeOrLeaveHousehold(auth, targetUserId);
+      await removeOrLeaveHousehold(auth, targetUserId);
       sendJson(res, 200, { ok: true });
       return true;
     }
 
     // Personal MCP API Tokens & Connected OAuth AI Apps
     if (method === "GET" && pathname === "/api/tokens") {
-      const auth = requireAuth(req, res);
+      const auth = await requireAuth(req, res);
       if (!auth) return true;
       sendJson(res, 200, {
-        tokens: listUserApiTokens(auth.user.id),
-        connectedApps: listConnectedOAuthApps(auth.user.id),
+        tokens: await listUserApiTokens(auth.user.id),
+        connectedApps: await listConnectedOAuthApps(auth.user.id),
         mcpUrl: `${getRequestOrigin(req)}/mcp`,
       });
       return true;
     }
 
     if (method === "DELETE" && pathname.startsWith("/api/mcp/connections/")) {
-      const auth = requireAuth(req, res);
+      const auth = await requireAuth(req, res);
       if (!auth) return true;
       const clientId = decodeURIComponent(
         pathname.slice("/api/mcp/connections/".length),
@@ -352,23 +352,23 @@ export async function handleApiRequest(
         sendJson(res, 400, { error: "missing_client_id" });
         return true;
       }
-      revokeConnectedOAuthApp(auth.user.id, clientId);
+      await revokeConnectedOAuthApp(auth.user.id, clientId);
       sendJson(res, 200, { ok: true });
       return true;
     }
 
     if (method === "POST" && pathname === "/api/tokens") {
-      const auth = requireAuth(req, res);
+      const auth = await requireAuth(req, res);
       if (!auth) return true;
       const body = await readJsonBody(req);
       const name = clampString(body.name, 50) ?? "AI Assistant";
-      const created = createUserApiToken(auth, name);
+      const created = await createUserApiToken(auth, name);
       sendJson(res, 201, created);
       return true;
     }
 
     if (method === "DELETE" && pathname.startsWith("/api/tokens/")) {
-      const auth = requireAuth(req, res);
+      const auth = await requireAuth(req, res);
       if (!auth) return true;
       const tokenId = decodeURIComponent(
         pathname.slice("/api/tokens/".length),
@@ -377,15 +377,15 @@ export async function handleApiRequest(
         sendJson(res, 400, { error: "missing_token_id" });
         return true;
       }
-      revokeUserApiToken(auth.user.id, tokenId);
+      await revokeUserApiToken(auth.user.id, tokenId);
       sendJson(res, 200, { ok: true });
       return true;
     }
 
     if (method === "GET" && pathname === "/api/account/export") {
-      const auth = requireAuth(req, res);
+      const auth = await requireAuth(req, res);
       if (!auth) return true;
-      const items = listHouseholdInventory(auth.household.id);
+      const items = await listHouseholdInventory(auth.household.id);
       const payload = {
         exportedAt: new Date().toISOString(),
         user: {
@@ -405,10 +405,10 @@ export async function handleApiRequest(
     }
 
     if (method === "DELETE" && pathname === "/api/account") {
-      const auth = requireAuth(req, res);
+      const auth = await requireAuth(req, res);
       if (!auth) return true;
       const db = getDb();
-      db.prepare("DELETE FROM users WHERE id = ?").run(auth.user.id);
+      await db.prepare("DELETE FROM users WHERE id = ?").run(auth.user.id);
       clearSessionCookie(req, res);
       logEvent("info", "account_deleted", { userId: auth.user.id });
       sendJson(res, 200, { ok: true });
@@ -420,7 +420,7 @@ export async function handleApiRequest(
         sendJson(res, 404, { error: "billing_disabled" });
         return true;
       }
-      const auth = requireAuth(req, res);
+      const auth = await requireAuth(req, res);
       if (!auth) return true;
       const rl = checkRateLimit(`checkout:${auth.user.id}`, 10, 10 * 60_000);
       if (!rl.allowed) {
@@ -444,7 +444,7 @@ export async function handleApiRequest(
         sendJson(res, 404, { error: "billing_disabled" });
         return true;
       }
-      const auth = requireAuth(req, res);
+      const auth = await requireAuth(req, res);
       if (!auth) return true;
       const portalUrl = await getCustomerPortalUrl(auth);
       sendJson(res, 200, { url: portalUrl });
@@ -454,7 +454,7 @@ export async function handleApiRequest(
     // ---- Entitlement-protected Pantry & Catalog routes ----
 
     if (method === "GET" && pathname.startsWith("/api/products/")) {
-      const auth = requireActiveEntitlement(req, res);
+      const auth = await requireActiveEntitlement(req, res);
       if (!auth) return true;
 
       const rawBarcode = decodeURIComponent(
@@ -466,19 +466,19 @@ export async function handleApiRequest(
         sendJson(res, 400, { error: "missing_barcode" });
         return true;
       }
-      const product = lookupProductForHousehold(auth.household.id, rawBarcode);
+      const product = await lookupProductForHousehold(auth.household.id, rawBarcode);
       if (!product) {
         sendJson(res, 404, { error: "not_found", barcode: rawBarcode });
         return true;
       }
       const inventory =
-        getInventoryJoined(auth.household.id, product.gtin14) ?? null;
+        (await getInventoryJoined(auth.household.id, product.gtin14)) ?? null;
       sendJson(res, 200, { ...product, inventory });
       return true;
     }
 
     if (method === "POST" && pathname === "/api/products") {
-      const auth = requireActiveEntitlement(req, res);
+      const auth = await requireActiveEntitlement(req, res);
       if (!auth) return true;
 
       const body = await readJsonBody(req);
@@ -497,12 +497,13 @@ export async function handleApiRequest(
       const db = getDb();
 
       if (source === "openfoodfacts") {
-        db.prepare(
-          `INSERT OR IGNORE INTO products (gtin14, barcode, name, manufacturer, quantity, unit, source, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'openfoodfacts', ?)`,
+        await db.prepare(
+          `INSERT INTO products (gtin14, barcode, name, manufacturer, quantity, unit, source, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'openfoodfacts', ?)
+           ON CONFLICT DO NOTHING`,
         ).run(gtin14, barcode, name, manufacturer, quantity, unit, now);
       } else {
-        db.prepare(
+        await db.prepare(
           `INSERT INTO user_products (household_id, gtin14, barcode, name, manufacturer, quantity, unit, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(household_id, gtin14) DO UPDATE SET
@@ -538,15 +539,15 @@ export async function handleApiRequest(
     }
 
     if (method === "GET" && pathname === "/api/inventory") {
-      const auth = requireActiveEntitlement(req, res);
+      const auth = await requireActiveEntitlement(req, res);
       if (!auth) return true;
-      sendJson(res, 200, { items: listHouseholdInventory(auth.household.id) });
+      sendJson(res, 200, { items: await listHouseholdInventory(auth.household.id) });
       return true;
     }
 
     // Supermarket receipt photo -> parsed grocery items (Gemini Vision)
     if (method === "POST" && pathname === "/api/receipts/parse") {
-      const auth = requireActiveEntitlement(req, res);
+      const auth = await requireActiveEntitlement(req, res);
       if (!auth) return true;
 
       const rl = checkRateLimit(
@@ -579,7 +580,7 @@ export async function handleApiRequest(
 
     // Batch import confirmed receipt items into household inventory
     if (method === "POST" && pathname === "/api/inventory/batch") {
-      const auth = requireActiveEntitlement(req, res);
+      const auth = await requireActiveEntitlement(req, res);
       if (!auth) return true;
 
       const body = await readJsonBody(req, 128 * 1024);
@@ -589,10 +590,8 @@ export async function handleApiRequest(
         return true;
       }
       const db = getDb();
-      let saved;
-      db.exec("BEGIN;");
-      try {
-        saved = applyReceiptBatchImport(
+      const saved = await db.transaction((tx) =>
+        applyReceiptBatchImport(
           auth.household.id,
           auth.user.id,
           rawItems as Array<{
@@ -602,19 +601,16 @@ export async function handleApiRequest(
             unit?: string | null;
             location?: string | null;
           }>,
-        );
-        db.exec("COMMIT;");
-      } catch (err) {
-        db.exec("ROLLBACK;");
-        throw err;
-      }
+          tx,
+        ),
+      );
       sendJson(res, 200, { importedCount: saved.length, items: saved });
       return true;
     }
 
     // Non-barcode item quick-add (produce, eggs, herbs, etc.)
     if (method === "POST" && pathname === "/api/inventory/manual") {
-      const auth = requireActiveEntitlement(req, res);
+      const auth = await requireActiveEntitlement(req, res);
       if (!auth) return true;
 
       const body = await readJsonBody(req);
@@ -627,7 +623,7 @@ export async function handleApiRequest(
         body.quantity !== undefined && Number.isFinite(Number(body.quantity))
           ? Math.min(999, Math.max(0, Number(body.quantity)))
           : 1;
-      const item = addManualPantryItem(auth.household.id, auth.user.id, {
+      const item = await addManualPantryItem(auth.household.id, auth.user.id, {
         name,
         quantity,
         unit: clampString(body.unit, 32),
@@ -650,7 +646,7 @@ export async function handleApiRequest(
     }
 
     if (method === "POST" && pathname === "/api/inventory/adjust") {
-      const auth = requireActiveEntitlement(req, res);
+      const auth = await requireActiveEntitlement(req, res);
       if (!auth) return true;
 
       const body = await readJsonBody(req);
@@ -661,7 +657,7 @@ export async function handleApiRequest(
         return true;
       }
 
-      const item = adjustHouseholdInventory(auth.household.id, auth.user.id, {
+      const item = await adjustHouseholdInventory(auth.household.id, auth.user.id, {
         barcode,
         delta,
         location: clampString(body.location, 40) ?? undefined,
@@ -691,7 +687,7 @@ export async function handleApiRequest(
       (method === "PATCH" || method === "DELETE") &&
       pathname.startsWith("/api/inventory/")
     ) {
-      const auth = requireActiveEntitlement(req, res);
+      const auth = await requireActiveEntitlement(req, res);
       if (!auth) return true;
 
       const rawBarcode = decodeURIComponent(
@@ -707,7 +703,7 @@ export async function handleApiRequest(
       const db = getDb();
 
       if (method === "DELETE") {
-        db.prepare(
+        await db.prepare(
           `DELETE FROM inventory_items
            WHERE household_id = ? AND (gtin14 = ? OR barcode = ?)`,
         ).run(auth.household.id, gtin14, rawBarcode);
@@ -716,13 +712,13 @@ export async function handleApiRequest(
       }
 
       const body = await readJsonBody(req);
-      const existing = db
+      const existing = (await db
         .prepare(
           `SELECT * FROM inventory_items
            WHERE household_id = ? AND (gtin14 = ? OR barcode = ?)
            LIMIT 1`,
         )
-        .get(auth.household.id, gtin14, rawBarcode) as
+        .get(auth.household.id, gtin14, rawBarcode)) as
         | {
             gtin14: string;
             barcode: string;
@@ -759,7 +755,7 @@ export async function handleApiRequest(
           : existing.notes;
       const now = new Date().toISOString();
 
-      db.prepare(
+      await db.prepare(
         `UPDATE inventory_items
          SET quantity = ?, min_quantity = ?, location = ?, expiry_date = ?, notes = ?, updated_at = ?
          WHERE household_id = ? AND gtin14 = ?`,
@@ -774,20 +770,20 @@ export async function handleApiRequest(
         existing.gtin14,
       );
 
-      const item = getInventoryJoined(auth.household.id, existing.gtin14);
+      const item = await getInventoryJoined(auth.household.id, existing.gtin14);
       sendJson(res, 200, { item });
       return true;
     }
 
     if (method === "GET" && pathname === "/api/shopping-list") {
-      const auth = requireActiveEntitlement(req, res);
+      const auth = await requireActiveEntitlement(req, res);
       if (!auth) return true;
-      sendJson(res, 200, { items: listShoppingItems(auth.household.id) });
+      sendJson(res, 200, { items: await listShoppingItems(auth.household.id) });
       return true;
     }
 
     if (method === "POST" && pathname === "/api/scan-log") {
-      const auth = requireActiveEntitlement(req, res);
+      const auth = await requireActiveEntitlement(req, res);
       if (!auth) return true;
       const body = await readJsonBody(req);
       logEvent("info", "barcode_scanned", {
@@ -802,9 +798,9 @@ export async function handleApiRequest(
     }
 
     if (method === "GET" && pathname === "/api/scan-log") {
-      const auth = requireActiveEntitlement(req, res);
+      const auth = await requireActiveEntitlement(req, res);
       if (!auth) return true;
-      const rows = getDb()
+      const rows = (await getDb()
         .prepare(
           `SELECT barcode, delta, engine, ms, ts
            FROM scan_events
@@ -812,7 +808,7 @@ export async function handleApiRequest(
            ORDER BY ts DESC
            LIMIT 50`,
         )
-        .all(auth.household.id);
+        .all(auth.household.id));
       sendJson(res, 200, { scans: rows });
       return true;
     }

@@ -214,9 +214,10 @@ export function serializeCookie(
 }
 
 export function getClientIp(req: IncomingMessage): string {
-  const flyIp = req.headers["fly-client-ip"];
-  if (typeof flyIp === "string" && flyIp.trim()) {
-    return flyIp.trim();
+  // Set by the Vercel edge network; cannot be spoofed by the client.
+  const vercelIp = req.headers["x-vercel-forwarded-for"];
+  if (typeof vercelIp === "string" && vercelIp.trim()) {
+    return vercelIp.split(",")[0]!.trim();
   }
   const cfIp = req.headers["cf-connecting-ip"];
   if (typeof cfIp === "string" && cfIp.trim()) {

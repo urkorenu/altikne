@@ -10,15 +10,19 @@
     "preview": "vite preview",
     "start": "node --experimental-strip-types server/index.ts",
     "test": "node --experimental-strip-types --test server/__tests__/*.test.ts",
-    "ingest": "jobs/ingest-prices/.venv/bin/python jobs/ingest-prices/ingest.py --workers 8"
+    "ingest": "python3 jobs/ingest-prices/ingest.py --workers 8",
+    "import:sqlite": "node --experimental-strip-types scripts/import-sqlite.ts"
   },
   "dependencies": {
     "@zxing/browser": "^0.1.5",
     "@zxing/library": "^0.21.3",
+    "pg": "^8.13.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.2.17",
+    "@types/pg": "^8.11.10",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-basic-ssl": "^1.2.0",
@@ -26,5 +30,8 @@
     "typescript": "~5.6.2",
     "vite": "^6.0.0",
     "vite-plugin-pwa": "^0.21.1"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }

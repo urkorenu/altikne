@@ -241,17 +241,17 @@ function formatItemSummary(item: InventoryJoinedRow) {
   };
 }
 
-function executeTool(
+async function executeTool(
   auth: McpAuthContext,
   toolName: string,
   args: Record<string, unknown>,
-): { text: string; data: unknown; isError?: boolean } {
+): Promise<{ text: string; data: unknown; isError?: boolean }> {
   const hhId = auth.household.id;
 
   if (toolName === "get_pantry") {
     const locationFilter = clampString(args.location, 40);
     const includeOut = Boolean(args.include_out_of_stock);
-    let items = listHouseholdInventory(hhId);
+    let items = await listHouseholdInventory(hhId);
     if (!includeOut) {
       items = items.filter((i) => i.quantity > 0);
     }
@@ -264,11 +264,11 @@ function executeTool(
       grouped[loc] ??= [];
       grouped[loc].push(formatItemSummary(item));
     }
-    const expiringSoon = getExpiringItems(hhId, 7).map((i) => ({
+    const expiringSoon = (await getExpiringItems(hhId, 7)).map((i) => ({
       ...formatItemSummary(i),
       days_until_expiry: i.days_until_expiry,
     }));
-    const shoppingListCount = listShoppingItems(hhId).length;
+    const shoppingListCount = (await listShoppingItems(hhId)).length;
     const data = {
       household: auth.household.name,
       totalItems: items.length,
@@ -281,7 +281,7 @@ function executeTool(
 
   if (toolName === "search_pantry") {
     const query = clampString(args.query, 100) ?? "";
-    const matches = searchHouseholdInventory(hhId, query).map(formatItemSummary);
+    const matches = (await searchHouseholdInventory(hhId, query)).map(formatItemSummary);
     const data = { query, count: matches.length, matches };
     return { text: JSON.stringify(data, null, 2), data };
   }
@@ -291,7 +291,7 @@ function executeTool(
       args.days !== undefined && Number.isFinite(Number(args.days))
         ? Math.min(90, Math.max(1, Math.round(Number(args.days))))
         : 7;
-    const items = getExpiringItems(hhId, days).map((i) => ({
+    const items = (await getExpiringItems(hhId, days)).map((i) => ({
       ...formatItemSummary(i),
       days_until_expiry: i.days_until_expiry,
     }));
@@ -300,7 +300,7 @@ function executeTool(
   }
 
   if (toolName === "get_shopping_list") {
-    const items = listShoppingItems(hhId).map(formatItemSummary);
+    const items = (await listShoppingItems(hhId)).map(formatItemSummary);
     const data = { count: items.length, items };
     return { text: JSON.stringify(data, null, 2), data };
   }
@@ -318,7 +318,7 @@ function executeTool(
       args.quantity !== undefined && Number.isFinite(Number(args.quantity))
         ? Math.min(999, Math.max(0, Number(args.quantity)))
         : 1;
-    const item = addManualPantryItem(hhId, auth.user.id, {
+    const item = await addManualPantryItem(hhId, auth.user.id, {
       name,
       quantity: qty,
       location: clampString(args.location, 40) ?? "auto",
@@ -349,7 +349,7 @@ function executeTool(
     let barcode = clampString(args.barcode, 64);
     const nameQuery = clampString(args.name, 160);
     if (!barcode && nameQuery) {
-      const matches = searchHouseholdInventory(hhId, nameQuery);
+      const matches = await searchHouseholdInventory(hhId, nameQuery);
       if (matches.length === 0) {
         return {
           text: `No pantry item matching '${nameQuery}' was found.`,
@@ -366,7 +366,7 @@ function executeTool(
         isError: true,
       };
     }
-    const item = adjustHouseholdInventory(hhId, auth.user.id, {
+    const item = await adjustHouseholdInventory(hhId, auth.user.id, {
       barcode,
       delta,
       location: clampString(args.location, 40) ?? undefined,
@@ -398,7 +398,7 @@ function executeTool(
       let barcode = clampString(obj.barcode, 64);
       const nameQuery = clampString(obj.name, 160);
       if (!barcode && nameQuery) {
-        const matches = searchHouseholdInventory(hhId, nameQuery);
+        const matches = await searchHouseholdInventory(hhId, nameQuery);
         if (matches.length === 0) {
           notFound.push(nameQuery);
           continue;
@@ -407,7 +407,7 @@ function executeTool(
       }
       if (!barcode) continue;
 
-      const item = adjustHouseholdInventory(hhId, auth.user.id, {
+      const item = await adjustHouseholdInventory(hhId, auth.user.id, {
         barcode,
         delta,
         location: clampString(obj.location, 40) ?? undefined,
@@ -429,26 +429,26 @@ function executeTool(
         isError: true,
       };
     }
-    const existing = searchHouseholdInventory(hhId, name).find(
+    const existing = (await searchHouseholdInventory(hhId, name)).find(
       (i) => (i.name || "").trim().toLowerCase() === name.toLowerCase(),
     );
     let item: InventoryJoinedRow;
     if (existing) {
       const nextMin = Math.max(existing.min_quantity, existing.quantity);
-      item = adjustHouseholdInventory(hhId, auth.user.id, {
+      item = (await adjustHouseholdInventory(hhId, auth.user.id, {
         barcode: existing.barcode,
         delta: 0,
         minQuantity: Math.max(1, nextMin),
         engine: "mcp",
-      });
+      }));
     } else {
-      item = addManualPantryItem(hhId, auth.user.id, {
+      item = (await addManualPantryItem(hhId, auth.user.id, {
         name,
         quantity: 0,
         minQuantity: 1,
         location: "auto",
         engine: "mcp",
-      });
+      }));
     }
     const data = { item: formatItemSummary(item) };
     return { text: JSON.stringify(data, null, 2), data };
@@ -480,10 +480,10 @@ function jsonRpcError(
   return { jsonrpc: "2.0", id: id ?? null, error: { code, message } };
 }
 
-function handleJsonRpcMessage(
+async function handleJsonRpcMessage(
   auth: McpAuthContext,
   msg: JsonRpcRequest,
-): unknown | null {
+): Promise<unknown | null> {
   const method = msg.method ?? "";
   const id = msg.id;
   const params = msg.params ?? {};
@@ -525,7 +525,7 @@ function handleJsonRpcMessage(
       params.arguments && typeof params.arguments === "object"
         ? (params.arguments as Record<string, unknown>)
         : {};
-    const outcome = executeTool(auth, toolName, args);
+    const outcome = await executeTool(auth, toolName, args);
     return jsonRpcResult(id, {
       content: [{ type: "text", text: outcome.text }],
       structuredContent: outcome.data,
@@ -588,7 +588,7 @@ function handleJsonRpcMessage(
   if (method === "resources/read") {
     const uri = typeof params.uri === "string" ? params.uri : "";
     if (uri === "pantry://inventory") {
-      const items = listHouseholdInventory(auth.household.id).map(
+      const items = (await listHouseholdInventory(auth.household.id)).map(
         formatItemSummary,
       );
       return jsonRpcResult(id, {
@@ -606,7 +606,7 @@ function handleJsonRpcMessage(
       });
     }
     if (uri === "pantry://shopping-list") {
-      const items = listShoppingItems(auth.household.id).map(formatItemSummary);
+      const items = (await listShoppingItems(auth.household.id)).map(formatItemSummary);
       return jsonRpcResult(id, {
         contents: [
           {
@@ -643,7 +643,7 @@ export async function handleMcpRequest(
   }
 
   const origin = getRequestOrigin(req);
-  const auth = resolveMcpBearerAuth(req);
+  const auth = await resolveMcpBearerAuth(req);
   if (!auth) {
     sendJson(
       res,
@@ -696,7 +696,7 @@ export async function handleMcpRequest(
 
   try {
     const body = (await readJsonBody(req, 128 * 1024)) as JsonRpcRequest;
-    const response = handleJsonRpcMessage(auth, body);
+    const response = await handleJsonRpcMessage(auth, body);
     if (response === null) {
       res.statusCode = 202;
       res.end();
