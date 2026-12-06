@@ -12,7 +12,7 @@
     "test": "node --experimental-strip-types --test server/__tests__/*.test.ts",
     "ingest": "python3 jobs/ingest-prices/ingest.py --workers 8",
     "import:sqlite": "node --experimental-strip-types scripts/import-sqlite.ts",
-    "build:api": "esbuild server/vercelEntry.ts --bundle --platform=node --format=esm --target=node22 --packages=external --outfile=api/index.js"
+    "build:api": "esbuild server/vercelEntry.ts --bundle --platform=node --format=esm --target=node22 --packages=external --outfile=server-dist/handler.js"
   },
   "dependencies": {
     "@neon/config": "^1.14.17",
