@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { handleRequest, notFound } from "../server/handler.ts";
+import { handleRequest, notFound } from "./handler.ts";
 
 // Single Vercel Function for all server routes (see rewrites in vercel.json).
 export default async function handler(
