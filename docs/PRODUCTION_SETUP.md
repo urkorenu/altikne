@@ -10,7 +10,7 @@ Both Google OAuth verification and Lemon Squeezy require HTTPS and public legal 
 - Terms of Service: `https://altikne.com/terms`
 
 ### Connecting `altikne.com` on Vercel
-In the Vercel project: **Settings → Domains** → add `altikne.com` and `www.altikne.com`, then add the DNS records Vercel shows at your registrar (A record for the apex, CNAME for `www`). TLS is automatic. `vercel.json` redirects `www` to the apex.
+In the Vercel project: **Settings → Domains** → add `altikne.com` and `www.altikne.com`, then add the DNS records Vercel shows at your registrar (A record for the apex, CNAME for `www`). TLS is automatic. Choose which host is canonical in the Domains settings (e.g. set `www.altikne.com` to *Redirect to `altikne.com`*); do not also add a redirect in `vercel.json`, or the two will loop.
 
 ## 2. Google Sign-In (OAuth 2.0)
 
