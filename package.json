@@ -6,12 +6,13 @@
   "scripts": {
     "dev": "vite",
     "dev:host": "vite --host",
-    "build": "tsc -b && vite build",
+    "build": "npm run build:api && tsc -b && vite build",
     "preview": "vite preview",
     "start": "node --experimental-strip-types server/index.ts",
     "test": "node --experimental-strip-types --test server/__tests__/*.test.ts",
     "ingest": "python3 jobs/ingest-prices/ingest.py --workers 8",
-    "import:sqlite": "node --experimental-strip-types scripts/import-sqlite.ts"
+    "import:sqlite": "node --experimental-strip-types scripts/import-sqlite.ts",
+    "build:api": "esbuild server/vercelEntry.ts --bundle --platform=node --format=esm --target=node22 --packages=external --outfile=server-dist/handler.js"
   },
   "dependencies": {
     "@neon/config": "^1.14.17",
