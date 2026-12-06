@@ -171,7 +171,7 @@ export async function getCustomerPortalUrl(auth: AuthContext): Promise<string> {
         const updatePayment =
           data.data?.attributes?.urls?.update_payment_method ?? null;
         if (portal) {
-          getDb()
+          await getDb()
             .prepare(
               `UPDATE subscriptions
                SET customer_portal_url = ?, update_payment_url = COALESCE(?, update_payment_url), updated_at = ?
@@ -270,12 +270,13 @@ export async function handleLemonSqueezyWebhook(
   const eventKey = `${eventName}:${externalSubId ?? "none"}:${attrs.updated_at ?? attrs.created_at ?? bodyHash}`;
 
   const db = getDb();
-  const inserted = db
+  const inserted = (await db
     .prepare(
-      `INSERT OR IGNORE INTO webhook_events (id, provider, event_name, received_at)
-       VALUES (?, 'lemonsqueezy', ?, ?)`,
+      `INSERT INTO webhook_events (id, provider, event_name, received_at)
+       VALUES (?, 'lemonsqueezy', ?, ?)
+       ON CONFLICT DO NOTHING`,
     )
-    .run(eventKey, eventName, new Date().toISOString());
+    .run(eventKey, eventName, new Date().toISOString()));
 
   if (inserted.changes === 0) {
     sendJson(res, 200, { ok: true, duplicate: true });
@@ -291,27 +292,27 @@ export async function handleLemonSqueezyWebhook(
   let userId = payload.meta?.custom_data?.user_id?.trim() || null;
 
   if (userId) {
-    const exists = db
+    const exists = (await db
       .prepare("SELECT id FROM users WHERE id = ? LIMIT 1")
-      .get(userId) as { id: string } | undefined;
+      .get(userId)) as { id: string } | undefined;
     if (!exists) {
       userId = null;
     }
   }
 
   if (!userId && externalSubId) {
-    const bySub = db
+    const bySub = (await db
       .prepare(
         "SELECT user_id FROM subscriptions WHERE external_subscription_id = ? LIMIT 1",
       )
-      .get(externalSubId) as { user_id: string } | undefined;
+      .get(externalSubId)) as { user_id: string } | undefined;
     userId = bySub?.user_id ?? null;
   }
 
   if (!userId && attrs.user_email) {
-    const byEmail = db
+    const byEmail = (await db
       .prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1")
-      .get(attrs.user_email.trim()) as { id: string } | undefined;
+      .get(attrs.user_email.trim())) as { id: string } | undefined;
     userId = byEmail?.id ?? null;
   }
 
@@ -334,7 +335,7 @@ export async function handleLemonSqueezyWebhook(
   }
 
   const nowIso = new Date().toISOString();
-  db.prepare(
+  await db.prepare(
     `INSERT INTO subscriptions (
        user_id, provider, external_subscription_id, external_customer_id,
        variant_id, status, renews_at, ends_at,

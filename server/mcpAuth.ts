@@ -67,26 +67,26 @@ export type ApiTokenInfo = {
   createdAt: string;
 };
 
-export function listUserApiTokens(userId: string): ApiTokenInfo[] {
-  return getDb()
+export async function listUserApiTokens(userId: string): Promise<ApiTokenInfo[]> {
+  return (await getDb()
     .prepare(
-      `SELECT id, name, prefix, last_used_at AS lastUsedAt, created_at AS createdAt
+      `SELECT id, name, prefix, last_used_at AS "lastUsedAt", created_at AS "createdAt"
        FROM api_tokens
        WHERE user_id = ?
        ORDER BY created_at DESC`,
     )
-    .all(userId) as ApiTokenInfo[];
+    .all(userId)) as ApiTokenInfo[];
 }
 
-export function createUserApiToken(
+export async function createUserApiToken(
   auth: AuthContext,
   name: string,
-): { token: string; info: ApiTokenInfo } {
+): Promise<{ token: string; info: ApiTokenInfo }> {
   const db = getDb();
   const existingCount = (
-    db
+    (await db
       .prepare("SELECT COUNT(*) AS count FROM api_tokens WHERE user_id = ?")
-      .get(auth.user.id) as { count: number }
+      .get(auth.user.id)) as { count: number }
   ).count;
 
   if (existingCount >= 10) {
@@ -99,7 +99,7 @@ export function createUserApiToken(
   const prefix = rawToken.slice(0, 14);
   const nowIso = new Date().toISOString();
 
-  db.prepare(
+  await db.prepare(
     `INSERT INTO api_tokens (id, token_hash, prefix, name, user_id, household_id, last_used_at, created_at)
      VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
   ).run(id, tokenHash, prefix, name, auth.user.id, auth.household.id, nowIso);
@@ -111,8 +111,8 @@ export function createUserApiToken(
   };
 }
 
-export function revokeUserApiToken(userId: string, tokenId: string): void {
-  getDb()
+export async function revokeUserApiToken(userId: string, tokenId: string): Promise<void> {
+  await getDb()
     .prepare("DELETE FROM api_tokens WHERE id = ? AND user_id = ?")
     .run(tokenId, userId);
 }
@@ -124,26 +124,26 @@ export type ConnectedOAuthApp = {
   expiresAt: string;
 };
 
-export function listConnectedOAuthApps(userId: string): ConnectedOAuthApp[] {
+export async function listConnectedOAuthApps(userId: string): Promise<ConnectedOAuthApp[]> {
   const nowIso = new Date().toISOString();
-  return getDb()
+  return (await getDb()
     .prepare(
       `SELECT
-         t.client_id AS clientId,
-         COALESCE(c.client_name, t.client_id) AS clientName,
-         MIN(t.created_at) AS connectedAt,
-         MAX(t.expires_at) AS expiresAt
+         t.client_id AS "clientId",
+         COALESCE(c.client_name, t.client_id) AS "clientName",
+         MIN(t.created_at) AS "connectedAt",
+         MAX(t.expires_at) AS "expiresAt"
        FROM oauth_access_tokens t
        LEFT JOIN oauth_clients c ON c.client_id = t.client_id
        WHERE t.user_id = ? AND t.expires_at > ?
        GROUP BY t.client_id
        ORDER BY MAX(t.created_at) DESC`,
     )
-    .all(userId, nowIso) as ConnectedOAuthApp[];
+    .all(userId, nowIso)) as ConnectedOAuthApp[];
 }
 
-export function revokeConnectedOAuthApp(userId: string, clientId: string): void {
-  getDb()
+export async function revokeConnectedOAuthApp(userId: string, clientId: string): Promise<void> {
+  await getDb()
     .prepare(
       "DELETE FROM oauth_access_tokens WHERE user_id = ? AND client_id = ?",
     )
@@ -160,21 +160,21 @@ export type McpAuthContext = {
   authType: "api_token" | "oauth";
 };
 
-function hydrateUserContext(
+async function hydrateUserContext(
   userId: string,
   preferredHouseholdId: string,
   authType: "api_token" | "oauth",
-): McpAuthContext | null {
+): Promise<McpAuthContext | null> {
   const db = getDb();
-  const user = db
+  const user = (await db
     .prepare("SELECT * FROM users WHERE id = ? LIMIT 1")
-    .get(userId) as UserRow | undefined;
+    .get(userId)) as UserRow | undefined;
   if (!user) {
     return null;
   }
 
   const household =
-    (db
+    ((await db
       .prepare(
         `SELECT h.id, h.name, h.owner_user_id, hm.role
          FROM household_members hm
@@ -182,8 +182,8 @@ function hydrateUserContext(
          WHERE hm.user_id = ? AND h.id = ?
          LIMIT 1`,
       )
-      .get(user.id, preferredHouseholdId) as HouseholdRow | undefined) ??
-    (db
+      .get(user.id, preferredHouseholdId)) as HouseholdRow | undefined) ??
+    ((await db
       .prepare(
         `SELECT h.id, h.name, h.owner_user_id, hm.role
          FROM household_members hm
@@ -192,16 +192,16 @@ function hydrateUserContext(
          ORDER BY hm.joined_at ASC
          LIMIT 1`,
       )
-      .get(user.id) as HouseholdRow | undefined);
+      .get(user.id)) as HouseholdRow | undefined);
 
   if (!household) {
     return null;
   }
 
   const sub =
-    (db
+    ((await db
       .prepare("SELECT * FROM subscriptions WHERE user_id = ? LIMIT 1")
-      .get(user.id) as SubscriptionRow | undefined) ?? null;
+      .get(user.id)) as SubscriptionRow | undefined) ?? null;
 
   const entitlement = computeEntitlement(user, sub);
   return {
@@ -212,7 +212,7 @@ function hydrateUserContext(
   };
 }
 
-export function resolveMcpBearerAuth(req: IncomingMessage): McpAuthContext | null {
+export async function resolveMcpBearerAuth(req: IncomingMessage): Promise<McpAuthContext | null> {
   let rawToken = "";
   const header = req.headers.authorization;
   if (header && header.toLowerCase().startsWith("bearer ")) {
@@ -238,16 +238,16 @@ export function resolveMcpBearerAuth(req: IncomingMessage): McpAuthContext | nul
   const nowIso = new Date().toISOString();
 
   // 1. Personal API token
-  const apiRow = db
+  const apiRow = (await db
     .prepare(
       "SELECT id, user_id, household_id FROM api_tokens WHERE token_hash = ? LIMIT 1",
     )
-    .get(tokenHash) as
+    .get(tokenHash)) as
     | { id: string; user_id: string; household_id: string }
     | undefined;
 
   if (apiRow) {
-    db.prepare("UPDATE api_tokens SET last_used_at = ? WHERE id = ?").run(
+    await db.prepare("UPDATE api_tokens SET last_used_at = ? WHERE id = ?").run(
       nowIso,
       apiRow.id,
     );
@@ -255,11 +255,11 @@ export function resolveMcpBearerAuth(req: IncomingMessage): McpAuthContext | nul
   }
 
   // 2. OAuth 2.1 access token
-  const oauthRow = db
+  const oauthRow = (await db
     .prepare(
       "SELECT user_id, household_id, expires_at FROM oauth_access_tokens WHERE token_hash = ? LIMIT 1",
     )
-    .get(tokenHash) as
+    .get(tokenHash)) as
     | { user_id: string; household_id: string; expires_at: string }
     | undefined;
 
@@ -468,7 +468,7 @@ export async function handleMcpOAuthRequest(
       }
 
       const clientId = `mcp_${crypto.randomBytes(12).toString("hex")}`;
-      getDb()
+      await getDb()
         .prepare(
           `INSERT INTO oauth_clients (client_id, client_name, redirect_uris, created_at)
            VALUES (?, ?, ?, ?)`,
@@ -512,11 +512,11 @@ export async function handleMcpOAuthRequest(
     const scope =
       url.searchParams.get("scope")?.trim() || "pantry:read pantry:write";
 
-    const client = getDb()
+    const client = (await getDb()
       .prepare(
         "SELECT client_id, client_name, redirect_uris FROM oauth_clients WHERE client_id = ? LIMIT 1",
       )
-      .get(clientId) as
+      .get(clientId)) as
       | { client_id: string; client_name: string; redirect_uris: string }
       | undefined;
 
@@ -535,7 +535,7 @@ export async function handleMcpOAuthRequest(
       return true;
     }
 
-    const auth = getAuthContext(req);
+    const auth = await getAuthContext(req);
     if (!auth) {
       const target = isGoogleAuthConfigured()
         ? `/auth/google?redirect_to=${encodeURIComponent(urlStr)}`
@@ -570,7 +570,7 @@ export async function handleMcpOAuthRequest(
       sendJson(res, 403, { error: "csrf_rejected" });
       return true;
     }
-    const auth = getAuthContext(req);
+    const auth = await getAuthContext(req);
     if (!auth) {
       sendJson(res, 401, { error: "unauthorized" });
       return true;
@@ -584,11 +584,11 @@ export async function handleMcpOAuthRequest(
     const scope = (form.scope ?? "").trim() || "pantry:read pantry:write";
     const decision = (form.decision ?? "").trim();
 
-    const client = getDb()
+    const client = (await getDb()
       .prepare(
         "SELECT client_id, redirect_uris FROM oauth_clients WHERE client_id = ? LIMIT 1",
       )
-      .get(clientId) as { client_id: string; redirect_uris: string } | undefined;
+      .get(clientId)) as { client_id: string; redirect_uris: string } | undefined;
 
     if (!client) {
       sendJson(res, 400, { error: "invalid_client" });
@@ -618,10 +618,10 @@ export async function handleMcpOAuthRequest(
     const expiresAt = new Date(Date.now() + AUTH_CODE_TTL_MS).toISOString();
 
     const db = getDb();
-    db.prepare("DELETE FROM oauth_auth_codes WHERE expires_at <= ?").run(
+    await db.prepare("DELETE FROM oauth_auth_codes WHERE expires_at <= ?").run(
       new Date().toISOString(),
     );
-    db.prepare(
+    await db.prepare(
       `INSERT INTO oauth_auth_codes (code_hash, client_id, user_id, household_id, redirect_uri, code_challenge, scope, expires_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
@@ -670,9 +670,9 @@ export async function handleMcpOAuthRequest(
       }
 
       const codeHash = sha256Hex(code);
-      const stored = db
+      const stored = (await db
         .prepare("SELECT * FROM oauth_auth_codes WHERE code_hash = ? LIMIT 1")
-        .get(codeHash) as
+        .get(codeHash)) as
         | {
             code_hash: string;
             client_id: string;
@@ -686,7 +686,7 @@ export async function handleMcpOAuthRequest(
         | undefined;
 
       if (stored) {
-        db.prepare("DELETE FROM oauth_auth_codes WHERE code_hash = ?").run(
+        await db.prepare("DELETE FROM oauth_auth_codes WHERE code_hash = ?").run(
           codeHash,
         );
       }
@@ -708,7 +708,7 @@ export async function handleMcpOAuthRequest(
         now.getTime() + ACCESS_TOKEN_TTL_SECONDS * 1000,
       ).toISOString();
 
-      db.prepare(
+      await db.prepare(
         `INSERT INTO oauth_access_tokens (token_hash, refresh_token_hash, client_id, user_id, household_id, scope, expires_at, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
@@ -738,11 +738,11 @@ export async function handleMcpOAuthRequest(
         sendJson(res, 400, { error: "invalid_request" });
         return true;
       }
-      const existing = db
+      const existing = (await db
         .prepare(
           "SELECT * FROM oauth_access_tokens WHERE refresh_token_hash = ? LIMIT 1",
         )
-        .get(sha256Hex(refreshToken)) as
+        .get(sha256Hex(refreshToken))) as
         | {
             token_hash: string;
             client_id: string;
@@ -763,10 +763,10 @@ export async function handleMcpOAuthRequest(
         now.getTime() + ACCESS_TOKEN_TTL_SECONDS * 1000,
       ).toISOString();
 
-      db.prepare("DELETE FROM oauth_access_tokens WHERE token_hash = ?").run(
+      await db.prepare("DELETE FROM oauth_access_tokens WHERE token_hash = ?").run(
         existing.token_hash,
       );
-      db.prepare(
+      await db.prepare(
         `INSERT INTO oauth_access_tokens (token_hash, refresh_token_hash, client_id, user_id, household_id, scope, expires_at, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(

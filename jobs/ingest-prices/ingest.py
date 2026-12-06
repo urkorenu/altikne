@@ -1,25 +1,25 @@
 #!/usr/bin/env python3
-"""Ingest Israeli supermarket PriceFull XML files from all supported chains into SQLite."""
+"""Ingest Israeli supermarket PriceFull XML files from all supported chains into Postgres.
+
+Connection string comes from --database-url or the DATABASE_URL env var (same Neon database the app uses).
+"""
 
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import sqlite3
+import os
 import sys
 from datetime import datetime, timezone
-from pathlib import Path
 
 import httpx
+import psycopg
 import israeli_prices as ilp
 from israeli_prices.core.http import HttpClient, USER_AGENT
 
 
-def init_db(db_path: Path) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path, timeout=30.0)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA busy_timeout=5000;")
+def init_db(database_url: str) -> psycopg.Connection:
+    conn = psycopg.connect(database_url, autocommit=True)
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS products (
@@ -34,9 +34,7 @@ def init_db(db_path: Path) -> sqlite3.Connection:
         );
         """
     )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode);"
-    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode);")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS chains (
@@ -48,7 +46,6 @@ def init_db(db_path: Path) -> sqlite3.Connection:
         );
         """
     )
-    conn.commit()
     return conn
 
 
@@ -124,7 +121,7 @@ def clean_text(value: str | None) -> str | None:
 
 
 def upsert_items(
-    conn: sqlite3.Connection,
+    conn: psycopg.Connection,
     chain: str,
     items: list[ilp.PriceItem],
 ) -> tuple[int, int]:
@@ -153,15 +150,15 @@ def upsert_items(
     chunk_size = 500
     for start in range(0, len(row_list), chunk_size):
         chunk = row_list[start : start + chunk_size]
-        with conn:
-            conn.executemany(
+        with conn.transaction():
+            conn.cursor().executemany(
                 """
                 INSERT INTO products (gtin14, barcode, name, manufacturer, quantity, unit, source, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT(gtin14) DO UPDATE SET
                     name = CASE
                         WHEN products.source = 'user' THEN products.name
-                        WHEN length(excluded.name) > length(products.name) THEN excluded.name
+                        WHEN char_length(excluded.name) > char_length(products.name) THEN excluded.name
                         ELSE products.name
                     END,
                     manufacturer = COALESCE(products.manufacturer, excluded.manufacturer),
@@ -169,7 +166,7 @@ def upsert_items(
                     unit = COALESCE(products.unit, excluded.unit),
                     source = CASE
                         WHEN products.source = 'user' THEN products.source
-                        WHEN length(excluded.name) > length(products.name) THEN excluded.source
+                        WHEN char_length(excluded.name) > char_length(products.name) THEN excluded.source
                         ELSE products.source
                     END,
                     updated_at = excluded.updated_at;
@@ -199,20 +196,22 @@ def main() -> int:
         help="Number of parallel chain downloaders",
     )
     parser.add_argument(
-        "--db",
-        type=Path,
-        default=Path(__file__).resolve().parents[2] / "data" / "pantry.db",
-        help="Output SQLite DB path",
+        "--database-url",
+        default=os.environ.get("DATABASE_URL"),
+        help="Postgres connection string (defaults to $DATABASE_URL)",
     )
     args = parser.parse_args()
+    if not args.database_url:
+        print("DATABASE_URL (or --database-url) is required", file=sys.stderr)
+        return 2
 
-    conn = init_db(args.db)
-    with conn:
+    conn = init_db(args.database_url)
+    with conn.transaction():
         for c in implemented_chains:
             conn.execute(
                 """
                 INSERT INTO chains (slug, name, name_he)
-                VALUES (?, ?, ?)
+                VALUES (%s, %s, %s)
                 ON CONFLICT(slug) DO UPDATE SET
                     name = excluded.name,
                     name_he = excluded.name_he;
@@ -238,12 +237,12 @@ def main() -> int:
                     continue
                 seen, upserted = upsert_items(conn, slug, items)
                 now = datetime.now(timezone.utc).isoformat()
-                with conn:
+                with conn.transaction():
                     conn.execute(
                         """
                         UPDATE chains
-                        SET product_count = ?, last_ingested_at = ?
-                        WHERE slug = ?
+                        SET product_count = %s, last_ingested_at = %s
+                        WHERE slug = %s
                         """,
                         (upserted, now, slug),
                     )
@@ -259,7 +258,7 @@ def main() -> int:
 
     total = conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
     print(
-        f"\nCatalog ready at {args.db} — {total:,} total unique products "
+        f"\nCatalog ready — {total:,} total unique products "
         f"({succeeded}/{len(args.chains)} chains succeeded).",
         flush=True,
     )
@@ -268,7 +267,7 @@ def main() -> int:
 
     for test_code in ("3560071352776", "3560070800292", "7290000188355"):
         sample = conn.execute(
-            "SELECT barcode, name, manufacturer, quantity, unit, source FROM products WHERE barcode = ?",
+            "SELECT barcode, name, manufacturer, quantity, unit, source FROM products WHERE barcode = %s",
             (test_code,),
         ).fetchone()
         print(f"Check {test_code}: {sample or 'not found'}")

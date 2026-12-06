@@ -1,3 +1,4 @@
+import type { Db } from "./db.ts";
 import {
   addManualPantryItem,
   adjustHouseholdInventory,
@@ -72,13 +73,13 @@ const RESPONSE_SCHEMA = {
 const NON_FOOD_EXCLUSION_RE =
   /^(שקית|שקיות|שקית נשיאה|פיקדון|הנח[הת]|מבצע|סה"?כ|מע"?מ|לתשלום|אשראי|מזומן|עודף|קופון)/;
 
-export function normalizeParsedReceipt(
+export async function normalizeParsedReceipt(
   householdId: string,
   raw: {
     storeName?: unknown;
     items?: unknown;
   },
-): ParsedReceiptResult {
+): Promise<ParsedReceiptResult> {
   const storeName = clampString(raw.storeName, 80);
   const rawItems = Array.isArray(raw.items) ? raw.items : [];
   const dedup = new Map<string, ParsedReceiptItem>();
@@ -100,7 +101,7 @@ export function normalizeParsedReceipt(
     let catalogBarcode: string | null = null;
 
     if (validBarcode) {
-      const catalogProd = lookupProductForHousehold(householdId, validBarcode);
+      const catalogProd = await lookupProductForHousehold(householdId, validBarcode);
       if (catalogProd) {
         finalName = catalogProd.name;
         matchedCatalog = true;
@@ -245,7 +246,7 @@ export async function parseReceiptImage(
     throw new HttpError(502, "receipt_parse_failed");
   }
 
-  const result = normalizeParsedReceipt(householdId, parsed);
+  const result = await normalizeParsedReceipt(householdId, parsed);
   logEvent("info", "receipt_parsed", {
     householdId,
     storeName: result.storeName,
@@ -254,7 +255,7 @@ export async function parseReceiptImage(
   return result;
 }
 
-export function applyReceiptBatchImport(
+export async function applyReceiptBatchImport(
   householdId: string,
   userId: string,
   items: Array<{
@@ -264,7 +265,8 @@ export function applyReceiptBatchImport(
     unit?: string | null;
     location?: string | null;
   }>,
-): InventoryJoinedRow[] {
+  db?: Db,
+): Promise<InventoryJoinedRow[]> {
   const saved: InventoryJoinedRow[] = [];
 
   for (const raw of items.slice(0, 100)) {
@@ -278,21 +280,26 @@ export function applyReceiptBatchImport(
     const barcode = clampString(raw.barcode, 64);
 
     if (barcode) {
-      const item = adjustHouseholdInventory(householdId, userId, {
-        barcode,
-        delta: qty,
-        location,
-        engine: "receipt",
-      });
+      const item = await adjustHouseholdInventory(
+        householdId,
+        userId,
+        { barcode, delta: qty, location, engine: "receipt" },
+        db,
+      );
       saved.push(item);
     } else {
-      const item = addManualPantryItem(householdId, userId, {
-        name,
-        quantity: qty,
-        unit: clampString(raw.unit, 32),
-        location,
-        engine: "receipt",
-      });
+      const item = await addManualPantryItem(
+        householdId,
+        userId,
+        {
+          name,
+          quantity: qty,
+          unit: clampString(raw.unit, 32),
+          location,
+          engine: "receipt",
+        },
+        db,
+      );
       saved.push(item);
     }
   }

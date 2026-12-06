@@ -190,26 +190,26 @@ export function computeEntitlement(
   };
 }
 
-export function upsertUserWithHousehold(params: {
+export async function upsertUserWithHousehold(params: {
   googleSub: string;
   email: string;
   name: string;
   avatarUrl: string | null;
   trialDaysOverride?: number;
-}): { user: UserRow; household: HouseholdRow; isNew: boolean } {
+}): Promise<{ user: UserRow; household: HouseholdRow; isNew: boolean }> {
   const db = getDb();
   const now = new Date();
   const nowIso = now.toISOString();
 
-  const existing = db
+  const existing = (await db
     .prepare("SELECT * FROM users WHERE google_sub = ? LIMIT 1")
-    .get(params.googleSub) as UserRow | undefined;
+    .get(params.googleSub)) as UserRow | undefined;
 
   let user: UserRow;
   let isNew = false;
 
   if (existing) {
-    db.prepare(
+    await db.prepare(
       `UPDATE users
        SET email = ?, name = ?, avatar_url = ?, updated_at = ?
        WHERE id = ?`,
@@ -230,7 +230,7 @@ export function upsertUserWithHousehold(params: {
       now.getTime() + trialDays * 24 * 60 * 60 * 1000,
     ).toISOString();
     const userId = `usr_${crypto.randomBytes(12).toString("hex")}`;
-    db.prepare(
+    await db.prepare(
       `INSERT INTO users (id, google_sub, email, name, avatar_url, trial_ends_at, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
@@ -255,7 +255,7 @@ export function upsertUserWithHousehold(params: {
     };
   }
 
-  let household = db
+  let household = (await db
     .prepare(
       `SELECT h.id, h.name, h.owner_user_id, hm.role
        FROM household_members hm
@@ -264,17 +264,17 @@ export function upsertUserWithHousehold(params: {
        ORDER BY hm.joined_at ASC
        LIMIT 1`,
     )
-    .get(user.id) as HouseholdRow | undefined;
+    .get(user.id)) as HouseholdRow | undefined;
 
   if (!household) {
     const householdId = `hh_${crypto.randomBytes(12).toString("hex")}`;
     const firstName = user.name.trim().split(/\s+/)[0];
     const householdName = firstName ? `המזווה של ${firstName}` : "המזווה שלי";
-    db.prepare(
+    await db.prepare(
       `INSERT INTO households (id, name, owner_user_id, created_at)
        VALUES (?, ?, ?, ?)`,
     ).run(householdId, householdName, user.id, nowIso);
-    db.prepare(
+    await db.prepare(
       `INSERT INTO household_members (household_id, user_id, role, joined_at)
        VALUES (?, ?, 'owner', ?)`,
     ).run(householdId, user.id, nowIso);
@@ -289,10 +289,10 @@ export function upsertUserWithHousehold(params: {
   return { user, household, isNew };
 }
 
-export function createSession(
+export async function createSession(
   userId: string,
   userAgent: string | null,
-): { rawToken: string; expiresAt: string } {
+): Promise<{ rawToken: string; expiresAt: string }> {
   const db = getDb();
   const rawToken = crypto.randomBytes(32).toString("base64url");
   const tokenHash = sha256Hex(rawToken);
@@ -301,13 +301,13 @@ export function createSession(
     now.getTime() + SESSION_TTL_SECONDS * 1000,
   ).toISOString();
 
-  db.prepare(
+  await db.prepare(
     `INSERT INTO sessions (token_hash, user_id, expires_at, created_at, user_agent)
      VALUES (?, ?, ?, ?, ?)`,
   ).run(tokenHash, userId, expiresAt, now.toISOString(), userAgent?.slice(0, 200) ?? null);
 
   // Opportunistic cleanup of expired sessions
-  db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now.toISOString());
+  await db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now.toISOString());
 
   return { rawToken, expiresAt };
 }
@@ -349,7 +349,7 @@ export function clearSessionCookie(
   );
 }
 
-export function getAuthContext(req: IncomingMessage): AuthContext | null {
+export async function getAuthContext(req: IncomingMessage): Promise<AuthContext | null> {
   const cookies = parseCookies(req);
   const rawToken = cookies[SESSION_COOKIE_NAME];
   if (!rawToken) {
@@ -360,32 +360,32 @@ export function getAuthContext(req: IncomingMessage): AuthContext | null {
   const tokenHash = sha256Hex(rawToken);
   const nowIso = new Date().toISOString();
 
-  const session = db
+  const session = (await db
     .prepare(
       `SELECT token_hash, user_id, expires_at
        FROM sessions
        WHERE token_hash = ?
        LIMIT 1`,
     )
-    .get(tokenHash) as
+    .get(tokenHash)) as
     | { token_hash: string; user_id: string; expires_at: string }
     | undefined;
 
   if (!session || session.expires_at <= nowIso) {
     if (session) {
-      db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+      await db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
     }
     return null;
   }
 
-  const user = db
+  const user = (await db
     .prepare("SELECT * FROM users WHERE id = ? LIMIT 1")
-    .get(session.user_id) as UserRow | undefined;
+    .get(session.user_id)) as UserRow | undefined;
   if (!user) {
     return null;
   }
 
-  const household = db
+  const household = (await db
     .prepare(
       `SELECT h.id, h.name, h.owner_user_id, hm.role
        FROM household_members hm
@@ -394,15 +394,15 @@ export function getAuthContext(req: IncomingMessage): AuthContext | null {
        ORDER BY hm.joined_at ASC
        LIMIT 1`,
     )
-    .get(user.id) as HouseholdRow | undefined;
+    .get(user.id)) as HouseholdRow | undefined;
   if (!household) {
     return null;
   }
 
   const subscription =
-    (db
+    ((await db
       .prepare("SELECT * FROM subscriptions WHERE user_id = ? LIMIT 1")
-      .get(user.id) as SubscriptionRow | undefined) ?? null;
+      .get(user.id)) as SubscriptionRow | undefined) ?? null;
 
   return {
     user,
@@ -464,10 +464,10 @@ export async function handleAuthRequest(
         : "/";
 
     const db = getDb();
-    db.prepare("DELETE FROM oauth_states WHERE expires_at <= ?").run(
+    await db.prepare("DELETE FROM oauth_states WHERE expires_at <= ?").run(
       new Date().toISOString(),
     );
-    db.prepare(
+    await db.prepare(
       `INSERT INTO oauth_states (state, code_verifier, redirect_to, expires_at)
        VALUES (?, ?, ?, ?)`,
     ).run(state, codeVerifier, redirectTo, expiresAt);
@@ -506,11 +506,11 @@ export async function handleAuthRequest(
     }
 
     const db = getDb();
-    const stored = db
+    const stored = (await db
       .prepare(
         "SELECT state, code_verifier, redirect_to, expires_at FROM oauth_states WHERE state = ? LIMIT 1",
       )
-      .get(state) as
+      .get(state)) as
       | {
           state: string;
           code_verifier: string;
@@ -520,7 +520,7 @@ export async function handleAuthRequest(
       | undefined;
 
     if (stored) {
-      db.prepare("DELETE FROM oauth_states WHERE state = ?").run(state);
+      await db.prepare("DELETE FROM oauth_states WHERE state = ?").run(state);
     }
 
     if (!stored || stored.expires_at <= new Date().toISOString()) {
@@ -584,14 +584,14 @@ export async function handleAuthRequest(
         return true;
       }
 
-      const { user, isNew } = upsertUserWithHousehold({
+      const { user, isNew } = await upsertUserWithHousehold({
         googleSub: profile.sub,
         email: profile.email.trim().toLowerCase(),
         name: (profile.name || profile.email.split("@")[0] || "משתמש").trim(),
         avatarUrl: profile.picture?.trim() || null,
       });
 
-      const session = createSession(
+      const session = await createSession(
         user.id,
         typeof req.headers["user-agent"] === "string"
           ? req.headers["user-agent"]
@@ -619,10 +619,10 @@ export async function handleAuthRequest(
       sendJson(res, 403, { error: "csrf_rejected" });
       return true;
     }
-    const auth = getAuthContext(req);
+    const auth = await getAuthContext(req);
     if (auth) {
       const db = getDb();
-      db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(
+      await db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(
         auth.sessionTokenHash,
       );
     }
@@ -651,7 +651,7 @@ export async function handleAuthRequest(
         : "משתמש הדגמה";
     const expiredTrial = Boolean(body.expiredTrial);
 
-    const { user } = upsertUserWithHousehold({
+    const { user } = await upsertUserWithHousehold({
       googleSub: `dev:${email}`,
       email,
       name,
@@ -660,12 +660,12 @@ export async function handleAuthRequest(
     });
     if (expiredTrial) {
       const pastIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-      getDb()
+      await getDb()
         .prepare("UPDATE users SET trial_ends_at = ? WHERE id = ?")
         .run(pastIso, user.id);
     }
 
-    const session = createSession(user.id, "dev-login");
+    const session = await createSession(user.id, "dev-login");
     setSessionCookie(req, res, session.rawToken);
     sendJson(res, 200, { ok: true, userId: user.id });
     return true;

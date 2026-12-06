@@ -5,7 +5,6 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { DatabaseSync } from "node:sqlite";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { handleApiRequest } from "../apiHandler.ts";
 import { closeDb, getDb } from "../db.ts";
@@ -112,7 +111,7 @@ function signWebhook(body: string, secret: string): string {
 }
 
 describe("Production API, Multi-Tenancy, Security & Billing", () => {
-  before(() => {
+  before(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pantry-test-"));
     process.env.DATA_DIR = tmpDir;
     process.env.NODE_ENV = "test";
@@ -121,38 +120,11 @@ describe("Production API, Multi-Tenancy, Security & Billing", () => {
     delete process.env.GOOGLE_CLIENT_ID;
     delete process.env.GOOGLE_CLIENT_SECRET;
 
-    // Seed a legacy single-tenant DB first to verify safe auto-migration!
-    const legacyDb = new DatabaseSync(path.join(tmpDir, "pantry.db"));
-    legacyDb.exec(`
-      CREATE TABLE inventory_items (
-        gtin14 TEXT PRIMARY KEY,
-        barcode TEXT NOT NULL,
-        quantity REAL NOT NULL DEFAULT 0,
-        min_quantity REAL NOT NULL DEFAULT 1,
-        location TEXT NOT NULL DEFAULT 'מזווה',
-        expiry_date TEXT,
-        notes TEXT,
-        updated_at TEXT NOT NULL
-      );
-      CREATE TABLE scan_events (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        gtin14 TEXT,
-        barcode TEXT NOT NULL,
-        delta REAL NOT NULL,
-        engine TEXT,
-        ms INTEGER,
-        ts TEXT NOT NULL
-      );
-      INSERT INTO inventory_items (gtin14, barcode, quantity, updated_at)
-      VALUES ('07290000000017', '7290000000017', 3, '2026-01-01T00:00:00Z');
-    `);
-    legacyDb.close();
-
     const db = getDb();
-    db.prepare(
+    await db.prepare(
       `INSERT INTO chains (slug, name, name_he, product_count) VALUES ('shufersal', 'Shufersal', 'שופרסל', 1)`,
     ).run();
-    db.prepare(
+    await db.prepare(
       `INSERT INTO products (gtin14, barcode, name, manufacturer, quantity, unit, source, updated_at)
        VALUES ('07290000000017', '7290000000017', 'חלב תנובה 3%', 'תנובה', '1', 'ליטר', 'shufersal', ?)`,
     ).run(new Date().toISOString());
@@ -162,21 +134,21 @@ describe("Production API, Multi-Tenancy, Security & Billing", () => {
     resetRateLimitsForTests();
   });
 
-  after(() => {
-    closeDb();
+  after(async () => {
+    await closeDb();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("migrates legacy single-tenant DB cleanly while preserving backup table", () => {
+  it("creates the full schema on first connection", async () => {
     const db = getDb();
-    const tables = db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-      .all() as Array<{ name: string }>;
+    const tables = (await db
+      .prepare("SELECT table_name AS name FROM information_schema.tables WHERE table_schema = 'public'")
+      .all()) as Array<{ name: string }>;
     const names = tables.map((t) => t.name);
-    assert.ok(names.some((n) => n.startsWith("inventory_items_legacy_")));
     assert.ok(names.includes("users"));
     assert.ok(names.includes("households"));
     assert.ok(names.includes("subscriptions"));
+    assert.ok(names.includes("inventory_items"));
   });
 
   it("blocks unauthenticated access to pantry endpoints and scan logs", async () => {
@@ -762,7 +734,7 @@ describe("Production API, Multi-Tenancy, Security & Billing", () => {
     );
 
     // Normalization filters bags/discounts, deduplicates, and matches official catalog barcodes
-    const normalized = normalizeParsedReceipt(hhId, {
+    const normalized = await normalizeParsedReceipt(hhId, {
       storeName: "שופרסל",
       items: [
         { name: "חלב תנו 3%", barcode: "7290000000017", quantity: 2, location: "מקרר" },

@@ -1,22 +1,16 @@
 # Production Launch Checklist — אל תקנה (altikne.com)
 
-This guide walks through configuring `altikne.com`, Google Sign-In, Lemon Squeezy ($1/mo subscriptions), Litestream SQLite backups, and deploying to Fly.io or Render.
+This guide walks through configuring `altikne.com`, Google Sign-In, Lemon Squeezy ($1/mo subscriptions), a Neon Postgres database, and deploying to Vercel.
 
 ## 1. Domain & HTTPS (`altikne.com`)
 
-`APP_URL=https://altikne.com` is already set in `fly.toml` and `render.yaml`.
+Set `APP_URL=https://altikne.com` in the Vercel project's environment variables.
 Both Google OAuth verification and Lemon Squeezy require HTTPS and public legal URLs — both are built in:
 - Privacy Policy: `https://altikne.com/privacy`
 - Terms of Service: `https://altikne.com/terms`
 
-### Connecting `altikne.com` on Fly.io
-After your first `fly deploy`:
-```bash
-fly certs create altikne.com
-fly certs create www.altikne.com
-fly ips list
-```
-Add the `A` (IPv4) and `AAAA` (IPv6) records from `fly ips list` in your domain registrar DNS for `@` (root) and `www`. Fly automatically provisions Let's Encrypt TLS certificates.
+### Connecting `altikne.com` on Vercel
+In the Vercel project: **Settings → Domains** → add `altikne.com` and `www.altikne.com`, then add the DNS records Vercel shows at your registrar (A record for the apex, CNAME for `www`). TLS is automatic. `vercel.json` redirects `www` to the apex.
 
 ## 2. Google Sign-In (OAuth 2.0)
 
@@ -47,32 +41,28 @@ Add the `A` (IPv4) and `AAAA` (IPv6) records from `fly ips list` in your domain 
    - Signing secret: generate a strong random string → `LEMONSQUEEZY_WEBHOOK_SECRET`
    - Subscribe to all `subscription_*` events (`subscription_created`, `subscription_updated`, `subscription_cancelled`, `subscription_resumed`, `subscription_expired`, `subscription_paused`, `subscription_unpaused`, `subscription_payment_failed`, `subscription_payment_recovered`, `subscription_payment_success`).
 
-## 4. Litestream Continuous SQLite Backups (Cloudflare R2 or S3)
+## 4. Database (Neon Postgres)
 
-1. Create a private Cloudflare R2 (free tier up to 10GB) or AWS S3 bucket, e.g. `altikne-backups`.
-2. Create an R2/S3 API token with read/write access to that bucket.
-3. Set these secrets:
-   - `LITESTREAM_REPLICA_URL=s3://altikne-backups/pantry.db?endpoint=https://<account-id>.r2.cloudflarestorage.com&region=auto`
-   - `LITESTREAM_ACCESS_KEY_ID=<key>`
-   - `LITESTREAM_SECRET_ACCESS_KEY=<secret>`
+1. In the Vercel project: **Storage → Create Database → Neon** (or create a project at neon.tech). Pick the region closest to your Vercel Functions region.
+2. Use the **pooled** connection string (host contains `-pooler`) as `DATABASE_URL` for the app.
+3. The schema is created automatically on first request (`server/schema.ts`, idempotent). Neon keeps point-in-time history, which replaces Litestream backups.
 
-On container boot, `scripts/start.sh` automatically restores `pantry.db` from R2/S3 if the local volume is empty and continuously streams SQLite WAL changes every 10 seconds.
-
-## 5. Deploy on Fly.io
-
+### Migrating existing data from Fly (one time)
 ```bash
-fly volumes create pantry_data --region fra --size 1
-fly secrets set \
-  GOOGLE_CLIENT_ID="..." \
-  GOOGLE_CLIENT_SECRET="..." \
-  LEMONSQUEEZY_API_KEY="..." \
-  LEMONSQUEEZY_STORE_ID="..." \
-  LEMONSQUEEZY_VARIANT_ID="..." \
-  LEMONSQUEEZY_WEBHOOK_SECRET="..." \
-  LITESTREAM_REPLICA_URL="..." \
-  LITESTREAM_ACCESS_KEY_ID="..." \
-  LITESTREAM_SECRET_ACCESS_KEY="..."
-fly deploy
+fly ssh sftp get /data/pantry.db ./pantry.db     # while the Fly app is idle / read-only
+DATABASE_URL="postgres://..." npm run import:sqlite -- ./pantry.db
 ```
+Users, households, inventory, tokens and subscriptions are copied. The product catalog is rebuilt by the ingest job (or pass `--with-catalog`).
 
-> Note: `fly.toml` is configured with `memory = "1gb"` and `min_machines_running = 1` so the daily catalog refresh and live users have comfortable headroom without cold-start latency or OOMs.
+## 5. Price catalog ingest (GitHub Actions)
+
+`.github/workflows/ingest-prices.yml` runs `jobs/ingest-prices/ingest.py` daily and writes straight to Postgres. Add the repository secret `DATABASE_URL` (the same Neon string; the direct, non-pooled one is fine here), then run the workflow once manually (**Actions → Ingest supermarket prices → Run workflow**) to seed the catalog.
+
+## 6. Deploy on Vercel
+
+1. Import the repo in Vercel (framework preset: Vite; `vercel.json` already configures the build, rewrites and headers).
+2. Set environment variables (Production):
+   `DATABASE_URL`, `APP_URL=https://altikne.com`, `BILLING_ENABLED`, `TRIAL_DAYS`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GEMINI_API_KEY`, `LEMONSQUEEZY_*`.
+3. Deploy. All server routes (`/api`, `/auth`, `/oauth`, `/mcp`, `/.well-known`, `/healthz`) run in one Vercel Function (`api/index.ts`); the PWA is served from the CDN.
+
+> Notes: rate limiting is in-memory per function instance, so it is best-effort on Vercel. Request bodies are limited to 4.5 MB by Vercel (receipt uploads are capped at 4 MB).

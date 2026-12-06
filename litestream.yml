@@ -1,7 +1,0 @@
-dbs:
-  - path: ${DATA_DIR}/pantry.db
-    replicas:
-      - url: ${LITESTREAM_REPLICA_URL}
-        sync-interval: 10s
-        retention: 168h
-        snapshot-interval: 24h

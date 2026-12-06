@@ -10,7 +10,7 @@
 | DB (dev → prod) | **SQLite** (dev) → **PostgreSQL** (prod) | One schema via Drizzle ORM; easy local start |
 | Product ETL | **Python micro-job** using `israeli-prices` | Best chain coverage; run on cron (GitHub Actions or home server) |
 | Auth (v1) | **Magic link** (email) household-scoped | Family sharing without passwords; passkeys in v1.1 |
-| Hosting | **Fly.io / Railway** API + static CDN for PWA | HTTPS + camera; Israel latency acceptable for personal use |
+| Hosting | **Vercel** (static PWA on CDN + one Node Function for the API) + **Neon Postgres** | HTTPS + camera; Israel latency acceptable for personal use |
 
 ## Monorepo layout (target)
 
