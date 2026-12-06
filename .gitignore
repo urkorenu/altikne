@@ -10,3 +10,7 @@ __pycache__/
 .env.*.local
 
 .vercel
+.neon
+*.db
+*.db-shm
+*.db-wal

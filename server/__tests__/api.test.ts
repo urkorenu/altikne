@@ -115,6 +115,13 @@ describe("Production API, Multi-Tenancy, Security & Billing", () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pantry-test-"));
     process.env.DATA_DIR = tmpDir;
     process.env.NODE_ENV = "test";
+    // Never run against a real database by accident: use embedded Postgres unless a
+    // dedicated TEST_DATABASE_URL (e.g. a throwaway Neon branch) is provided.
+    if (process.env.TEST_DATABASE_URL) {
+      process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
+    } else {
+      delete process.env.DATABASE_URL;
+    }
     process.env.ALLOW_DEV_LOGIN = "1";
     process.env.LEMONSQUEEZY_WEBHOOK_SECRET = "test_webhook_secret_123";
     delete process.env.GOOGLE_CLIENT_ID;
@@ -122,11 +129,12 @@ describe("Production API, Multi-Tenancy, Security & Billing", () => {
 
     const db = getDb();
     await db.prepare(
-      `INSERT INTO chains (slug, name, name_he, product_count) VALUES ('shufersal', 'Shufersal', 'שופרסל', 1)`,
+      `INSERT INTO chains (slug, name, name_he, product_count) VALUES ('shufersal', 'Shufersal', 'שופרסל', 1) ON CONFLICT DO NOTHING`,
     ).run();
     await db.prepare(
       `INSERT INTO products (gtin14, barcode, name, manufacturer, quantity, unit, source, updated_at)
-       VALUES ('07290000000017', '7290000000017', 'חלב תנובה 3%', 'תנובה', '1', 'ליטר', 'shufersal', ?)`,
+       VALUES ('07290000000017', '7290000000017', 'חלב תנובה 3%', 'תנובה', '1', 'ליטר', 'shufersal', ?)
+       ON CONFLICT DO NOTHING`,
     ).run(new Date().toISOString());
   });
 
