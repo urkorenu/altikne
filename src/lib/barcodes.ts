@@ -1,4 +1,8 @@
 /** EAN-13 check digit validation (Israeli retail uses prefix 729). */
+export function validateBarcode(code: string): boolean {
+  return isValidEan13(code);
+}
+
 export function isValidEan13(code: string): boolean {
   if (!/^\d{13}$/.test(code)) {
     return false;
