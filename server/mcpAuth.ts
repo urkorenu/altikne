@@ -136,7 +136,7 @@ export async function listConnectedOAuthApps(userId: string): Promise<ConnectedO
        FROM oauth_access_tokens t
        LEFT JOIN oauth_clients c ON c.client_id = t.client_id
        WHERE t.user_id = ? AND t.expires_at > ?
-       GROUP BY t.client_id
+       GROUP BY t.client_id, c.client_name
        ORDER BY MAX(t.created_at) DESC`,
     )
     .all(userId, nowIso)) as ConnectedOAuthApp[];
